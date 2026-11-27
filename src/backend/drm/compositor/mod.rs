@@ -701,10 +701,11 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         let backup = current_config.clone();
         *current_config = state;
 
+        let is_async = presentation_mode == PresentationMode::Async;
         let res = surface.test_state(
-            self.build_planes(surface, supports_fencing, true),
+            self.build_planes(surface, supports_fencing, true, is_async),
             allow_modeset,
-            presentation_mode == PresentationMode::Async,
+            is_async,
         );
 
         if res.is_err() {
@@ -740,10 +741,11 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
             return Ok(());
         }
 
+        let is_async = presentation_mode == PresentationMode::Async;
         let res = surface.test_state(
-            self.build_planes(surface, supports_fencing, allow_partial_update),
+            self.build_planes(surface, supports_fencing, allow_partial_update, is_async),
             allow_modeset,
-            presentation_mode == PresentationMode::Async,
+            is_async,
         );
 
         if res.is_ok() {
@@ -755,17 +757,46 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         res
     }
 
+    fn has_explicit_wayland_buffers(&self) -> bool {
+        self.planes.iter().any(|(_, state)| {
+            state.buffer().is_some_and(|buf| match &buf.buffer {
+                ScanoutBuffer::Wayland(buffer) => buffer.has_release_point(),
+                _ => false,
+            })
+        })
+    }
+
+    fn attach_release_sync_file(&self, out_fence: OwnedFd) {
+        let mut buffers = self.planes.iter().filter_map(|(_, state)| {
+            state.buffer().and_then(|buf| match &buf.buffer {
+                ScanoutBuffer::Wayland(buffer) if buffer.has_release_point() => Some(buffer),
+                _ => None,
+            })
+        });
+        let Some(first) = buffers.next() else {
+            return;
+        };
+        for buf in buffers {
+            if let Ok(dup) = out_fence.try_clone() {
+                buf.add_release_sync_file(dup);
+            }
+        }
+        first.add_release_sync_file(out_fence);
+    }
+
     #[profiling::function]
     fn commit(
         &mut self,
         surface: &DrmSurface,
         supports_fencing: bool,
         allow_partial_update: bool,
-    ) -> Result<(), crate::backend::drm::error::Error> {
+        request_out_fence: bool,
+    ) -> Result<Option<OwnedFd>, crate::backend::drm::error::Error> {
         debug_assert!(!self.planes.iter().any(|(_, state)| state.needs_test));
-        surface.commit(
-            self.build_planes(surface, supports_fencing, allow_partial_update),
+        surface.commit_with_out_fence(
+            self.build_planes(surface, supports_fencing, allow_partial_update, false),
             PageFlipFlags::EVENT,
+            request_out_fence,
         )
     }
 
@@ -776,11 +807,14 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         supports_fencing: bool,
         allow_partial_update: bool,
         flip_flags: PageFlipFlags,
-    ) -> Result<(), crate::backend::drm::error::Error> {
+        request_out_fence: bool,
+    ) -> Result<Option<OwnedFd>, crate::backend::drm::error::Error> {
         debug_assert!(!self.planes.iter().any(|(_, state)| state.needs_test));
-        surface.page_flip(
-            self.build_planes(surface, supports_fencing, allow_partial_update),
+        let is_async = flip_flags.contains(PageFlipFlags::ASYNC);
+        surface.page_flip_with_out_fence(
+            self.build_planes(surface, supports_fencing, allow_partial_update, is_async),
             flip_flags,
+            request_out_fence && !is_async,
         )
     }
 
@@ -790,6 +824,7 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         surface: &'a DrmSurface,
         supports_fencing: bool,
         allow_partial_update: bool,
+        is_async: bool,
     ) -> impl IntoIterator<Item = super::PlaneState<'a>> {
         for (_, state) in self.planes.iter_mut().filter(|(_, state)| !state.skip) {
             if let Some(config) = state.config.as_mut() {
@@ -797,7 +832,7 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
                 // If the sync point has no native fence or the surface does not support
                 // fencing force a wait
                 if let Some((sync, fence)) = config.sync.as_mut() {
-                    if supports_fencing && fence.is_none() {
+                    if supports_fencing && fence.is_none() && (!is_async || sync.contains_fence()) {
                         *fence = sync.export().map(Arc::new);
                     }
                 }
@@ -841,10 +876,16 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
                     transform: config.properties.transform,
                     damage_clips: config.damage_clips.as_ref().map(|d| d.blob()),
                     fb: *config.buffer.as_ref(),
-                    fence: config
-                        .sync
-                        .as_ref()
-                        .and_then(|(_, fence)| fence.as_ref().map(|fence| fence.as_fd())),
+                    // For async page flips, omit already-signaled IN_FENCE_FD (e.g.
+                    // direct-scanout explicit sync whose acquire point already signaled)
+                    // because DRM/nvidia-drm can reject PAGE_FLIP_ASYNC when IN_FENCE_FD >= 0.
+                    fence: config.sync.as_ref().and_then(|(sync, fence)| {
+                        if is_async && !sync.contains_fence() {
+                            None
+                        } else {
+                            fence.as_ref().map(|fence| fence.as_fd())
+                        }
+                    }),
                 }),
             })
     }
@@ -2615,10 +2656,16 @@ where
             }
         }
 
+        let retired_has_explicit = self.current_frame.has_explicit_wayland_buffers();
         let flip = prepared_frame
             .frame
-            .commit(&self.surface, self.supports_fencing, false)
-            .map(|_| PresentationMode::VSync);
+            .commit(&self.surface, self.supports_fencing, false, retired_has_explicit)
+            .map(|out_fence| {
+                if let Some(out_fence) = out_fence {
+                    self.current_frame.attach_release_sync_file(out_fence);
+                }
+                PresentationMode::VSync
+            });
 
         let res = self.handle_flip(&prepared_frame, flip);
 
@@ -2653,12 +2700,18 @@ where
             user_data,
         } = self.queued_frame.take().unwrap();
 
+        let retired_has_explicit = self.current_frame.has_explicit_wayland_buffers();
         let allow_partial_update = prepared_frame.kind == PreparedFrameKind::Partial;
         let flip = if self.surface.commit_pending() {
             prepared_frame
                 .frame
-                .commit(&self.surface, self.supports_fencing, allow_partial_update)
-                .map(|_| PresentationMode::VSync)
+                .commit(
+                    &self.surface,
+                    self.supports_fencing,
+                    allow_partial_update,
+                    retired_has_explicit,
+                )
+                .map(|out_fence| (PresentationMode::VSync, out_fence))
         } else {
             let previous_state = self
                 .pending_frame
@@ -2695,32 +2748,47 @@ where
                     self.supports_fencing,
                     allow_partial_update,
                     flip_flags,
+                    retired_has_explicit,
                 )
-                .map(|_| {
-                    if flip_flags.contains(PageFlipFlags::ASYNC) {
+                .map(|out_fence| {
+                    let mode = if flip_flags.contains(PageFlipFlags::ASYNC) {
                         PresentationMode::Async
                     } else {
                         PresentationMode::VSync
-                    }
+                    };
+                    (mode, out_fence)
                 });
 
             // If an async page flip fails we retry without async and note
             // that it failed to not try again until the plane properties change.
-            if flip.is_err() && flip_flags.contains(PageFlipFlags::ASYNC) {
-                prepared_frame.frame.async_flip_failed = true;
-                prepared_frame
-                    .frame
-                    .page_flip(
-                        &self.surface,
-                        self.supports_fencing,
-                        allow_partial_update,
-                        PageFlipFlags::EVENT,
-                    )
-                    .map(|_| PresentationMode::VSync)
+            if let Err(err) = &flip {
+                if flip_flags.contains(PageFlipFlags::ASYNC) {
+                    debug!(?err, "async page flip failed, falling back to vsync");
+                    prepared_frame.frame.async_flip_failed = true;
+                    prepared_frame
+                        .frame
+                        .page_flip(
+                            &self.surface,
+                            self.supports_fencing,
+                            allow_partial_update,
+                            PageFlipFlags::EVENT,
+                            retired_has_explicit,
+                        )
+                        .map(|out_fence| (PresentationMode::VSync, out_fence))
+                } else {
+                    flip
+                }
             } else {
                 flip
             }
         };
+
+        let flip = flip.map(|(presentation_mode, out_fence)| {
+            if let Some(out_fence) = out_fence {
+                self.current_frame.attach_release_sync_file(out_fence);
+            }
+            presentation_mode
+        });
 
         let res = self.handle_flip(&prepared_frame, flip);
 

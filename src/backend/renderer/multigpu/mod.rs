@@ -2127,6 +2127,11 @@ where
         self.frame.as_mut().unwrap().wait(sync).map_err(Error::Render)
     }
 
+    #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+    fn track_wayland_buffer(&mut self, buffer: &crate::backend::renderer::utils::Buffer) {
+        self.frame.as_mut().unwrap().track_wayland_buffer(buffer);
+    }
+
     #[profiling::function]
     fn finish(mut self) -> Result<sync::SyncPoint, Self::Error> {
         self.finish_internal()

@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 #[cfg(debug_assertions)]
 use std::fmt;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{
     Arc, Mutex, RwLock,
     atomic::{AtomicBool, Ordering},
@@ -370,6 +370,7 @@ impl AtomicDrmSurface {
                 &connectors,
                 [],
                 [&plane_state],
+                false,
             )?;
             self.fd
                 .atomic_commit(
@@ -429,6 +430,7 @@ impl AtomicDrmSurface {
             &connectors,
             [&conn],
             [&plane_state],
+            false,
         )?;
         self.fd
             .atomic_commit(
@@ -486,6 +488,7 @@ impl AtomicDrmSurface {
             &conns,
             removed,
             [&plane_state],
+            false,
         )?;
 
         self.fd
@@ -540,6 +543,7 @@ impl AtomicDrmSurface {
             pending.connectors.iter(),
             [],
             [&plane_state],
+            false,
         )?;
         if let Err(err) = self
             .fd
@@ -663,6 +667,7 @@ impl AtomicDrmSurface {
             &pending.connectors,
             &[],
             [&plane_config],
+            false,
         )?;
 
         if *current == *pending {
@@ -735,6 +740,7 @@ impl AtomicDrmSurface {
             &pending_conns,
             removed,
             &*planes,
+            async_commit,
         )?;
 
         let mut flags = AtomicCommitFlags::TEST_ONLY;
@@ -773,6 +779,17 @@ impl AtomicDrmSurface {
         planes: impl IntoIterator<Item = PlaneState<'a>>,
         flip_flags: super::PageFlipFlags,
     ) -> Result<(), Error> {
+        self.commit_with_out_fence(planes, flip_flags, false).map(|_| ())
+    }
+
+    #[instrument(level = "trace", parent = &self.span, skip(self, planes))]
+    #[profiling::function]
+    pub(crate) fn commit_with_out_fence<'a>(
+        &self,
+        planes: impl IntoIterator<Item = PlaneState<'a>>,
+        flip_flags: super::PageFlipFlags,
+        request_out_fence: bool,
+    ) -> Result<Option<OwnedFd>, Error> {
         let flip_flags = self.flip_flags(flip_flags);
 
         if !self.active.load(Ordering::SeqCst) {
@@ -815,7 +832,7 @@ impl AtomicDrmSurface {
 
         // test the new config and return the request if it would be accepted by the driver.
         let prop_mapping = self.prop_mapping.read().unwrap();
-        let req = {
+        let mut req = {
             let req = AtomicRequest::build_request(
                 &prop_mapping,
                 self.crtc,
@@ -824,6 +841,7 @@ impl AtomicDrmSurface {
                 &pending_conns,
                 removed,
                 &*planes,
+                false,
             )?;
 
             if let Err(err) = self.fd.atomic_commit(
@@ -844,6 +862,11 @@ impl AtomicDrmSurface {
                 req
             }
         };
+
+        let mut out_fence_fd: i32 = -1;
+        if request_out_fence {
+            req.set_crtc_out_fence(self.crtc, &mut out_fence_fd);
+        }
 
         debug!("Setting screen: {:?}", req);
         let result = self
@@ -882,9 +905,11 @@ impl AtomicDrmSurface {
                     used_planes.remove(&plane.handle);
                 }
             }
+            let out_fence = (out_fence_fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(out_fence_fd) });
+            Ok(out_fence)
+        } else {
+            Err(result.unwrap_err())
         }
-
-        result
     }
 
     #[instrument(level = "trace", parent = &self.span, skip(self, planes))]
@@ -894,18 +919,31 @@ impl AtomicDrmSurface {
         planes: impl IntoIterator<Item = PlaneState<'a>>,
         flip_flags: PageFlipFlags,
     ) -> Result<(), Error> {
+        self.page_flip_with_out_fence(planes, flip_flags, false)
+            .map(|_| ())
+    }
+
+    #[instrument(level = "trace", parent = &self.span, skip(self, planes))]
+    #[profiling::function]
+    pub(crate) fn page_flip_with_out_fence<'a>(
+        &self,
+        planes: impl IntoIterator<Item = PlaneState<'a>>,
+        flip_flags: PageFlipFlags,
+        request_out_fence: bool,
+    ) -> Result<Option<OwnedFd>, Error> {
         let flip_flags = self.flip_flags(flip_flags);
 
         if !self.active.load(Ordering::SeqCst) {
             return Err(Error::DeviceInactive);
         }
 
+        let is_async = flip_flags.contains(AtomicCommitFlags::PAGE_FLIP_ASYNC);
         let mut used_planes = self.used_planes.lock().unwrap();
         let planes = planes.into_iter().collect::<Vec<_>>();
 
         // page flips work just like commits with fewer parameters..
         let prop_mapping = self.prop_mapping.read().unwrap();
-        let req = AtomicRequest::build_request(
+        let mut req = AtomicRequest::build_request(
             &prop_mapping,
             self.crtc,
             None,
@@ -913,7 +951,13 @@ impl AtomicDrmSurface {
             [],
             [],
             &*planes,
+            is_async,
         )?;
+
+        let mut out_fence_fd: i32 = -1;
+        if request_out_fence && !is_async {
+            req.set_crtc_out_fence(self.crtc, &mut out_fence_fd);
+        }
 
         // .. and without `AtomicCommitFlags::AllowModeset`.
         // If we would set anything here, that would require a modeset, this would fail,
@@ -945,9 +989,11 @@ impl AtomicDrmSurface {
                     used_planes.remove(&plane.handle);
                 }
             }
+            let out_fence = (out_fence_fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(out_fence_fd) });
+            Ok(out_fence)
+        } else {
+            Err(res.unwrap_err())
         }
-
-        res
     }
 
     // this helper function disconnects the plane.
@@ -1202,6 +1248,16 @@ impl<'a> AtomicRequest<'a> {
         Ok(())
     }
 
+    fn set_crtc_out_fence(&mut self, crtc: crtc::Handle, out_fence_fd: &mut i32) {
+        if self.mapping.crtc_prop_handle(crtc, "OUT_FENCE_PTR").is_ok() {
+            let crtc_props = self.crtc_props.entry(crtc).or_default();
+            crtc_props.insert(
+                "OUT_FENCE_PTR",
+                property::Value::Unknown(out_fence_fd as *mut i32 as u64),
+            );
+        }
+    }
+
     fn reset_crtc(&mut self, crtc: crtc::Handle) -> Result<(), Error> {
         let crtc_props = self.crtc_props.entry(crtc).or_default();
 
@@ -1213,7 +1269,12 @@ impl<'a> AtomicRequest<'a> {
         Ok(())
     }
 
-    fn set_plane(&mut self, crtc: crtc::Handle, plane_state: &PlaneState<'a>) -> Result<(), Error> {
+    fn set_plane(
+        &mut self,
+        crtc: crtc::Handle,
+        plane_state: &PlaneState<'a>,
+        skip_empty_in_fence: bool,
+    ) -> Result<(), Error> {
         let handle = plane_state.handle;
         let plane_props = self.plane_props.entry(handle).or_default();
 
@@ -1280,7 +1341,7 @@ impl<'a> AtomicRequest<'a> {
             if self.mapping.plane_prop_handle(handle, "IN_FENCE_FD").is_ok() {
                 if let Some(fence) = config.fence.as_ref().map(|f| f.as_raw_fd()) {
                     plane_props.insert("IN_FENCE_FD", property::Value::SignedRange(fence as i64));
-                } else {
+                } else if !skip_empty_in_fence {
                     plane_props.insert("IN_FENCE_FD", property::Value::SignedRange(-1));
                 }
             } else if config.fence.is_some() {
@@ -1410,6 +1471,16 @@ impl<'a> AtomicRequest<'a> {
         Ok(())
     }
 
+    fn set_crtc_out_fence(&mut self, crtc: crtc::Handle, out_fence_fd: &mut i32) {
+        if let Ok(prop) = self.mapping.crtc_prop_handle(crtc, "OUT_FENCE_PTR") {
+            self.request.add_property(
+                crtc,
+                prop,
+                property::Value::Unknown(out_fence_fd as *mut i32 as u64),
+            );
+        }
+    }
+
     fn reset_crtc(&mut self, crtc: crtc::Handle) -> Result<(), Error> {
         self.request.add_property(
             crtc,
@@ -1428,7 +1499,12 @@ impl<'a> AtomicRequest<'a> {
         Ok(())
     }
 
-    fn set_plane(&mut self, crtc: crtc::Handle, plane_state: &PlaneState<'_>) -> Result<(), Error> {
+    fn set_plane(
+        &mut self,
+        crtc: crtc::Handle,
+        plane_state: &PlaneState<'_>,
+        skip_empty_in_fence: bool,
+    ) -> Result<(), Error> {
         let handle = plane_state.handle;
         if let Some(config) = plane_state.config.as_ref() {
             // connect the plane to the CRTC
@@ -1530,7 +1606,7 @@ impl<'a> AtomicRequest<'a> {
                 if let Some(fence) = config.fence.as_ref().map(|f| f.as_raw_fd()) {
                     self.request
                         .add_property(handle, prop, property::Value::SignedRange(fence as i64));
-                } else {
+                } else if !skip_empty_in_fence {
                     self.request
                         .add_property(handle, prop, property::Value::SignedRange(-1));
                 }
@@ -1641,6 +1717,7 @@ impl<'a> AtomicRequest<'a> {
         connectors: impl IntoIterator<Item = &'a connector::Handle>,
         removed_connectors: impl IntoIterator<Item = &'a connector::Handle>,
         planes: impl IntoIterator<Item = &'a PlaneState<'a>>,
+        skip_empty_in_fence: bool,
     ) -> Result<AtomicRequest<'a>, Error> {
         let mut req = AtomicRequest::new(mapping);
 
@@ -1664,7 +1741,7 @@ impl<'a> AtomicRequest<'a> {
         req.set_crtc(crtc, blob, vrr)?;
 
         for plane_state in planes.into_iter() {
-            req.set_plane(crtc, plane_state)?;
+            req.set_plane(crtc, plane_state, skip_empty_in_fence)?;
         }
 
         Ok(req)

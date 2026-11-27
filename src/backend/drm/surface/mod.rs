@@ -419,11 +419,23 @@ impl DrmSurface {
         planes: impl IntoIterator<Item = PlaneState<'a>>,
         flip_flags: PageFlipFlags,
     ) -> Result<(), Error> {
+        self.commit_with_out_fence(planes, flip_flags, false)
+            .map(|_| ())
+    }
+
+    #[profiling::function]
+    pub(crate) fn commit_with_out_fence<'a>(
+        &self,
+        planes: impl IntoIterator<Item = PlaneState<'a>>,
+        flip_flags: PageFlipFlags,
+        request_out_fence: bool,
+    ) -> Result<Option<std::os::unix::io::OwnedFd>, Error> {
         match &*self.internal {
-            DrmSurfaceInternal::Atomic(surf) => surf.commit(planes, flip_flags),
+            DrmSurfaceInternal::Atomic(surf) => surf.commit_with_out_fence(planes, flip_flags, request_out_fence),
             DrmSurfaceInternal::Legacy(surf) => {
                 let fb = ensure_legacy_planes(self, planes)?;
-                surf.commit(fb, flip_flags)
+                surf.commit(fb, flip_flags)?;
+                Ok(None)
             }
         }
     }
@@ -441,11 +453,25 @@ impl DrmSurface {
         planes: impl IntoIterator<Item = PlaneState<'a>>,
         flip_flags: PageFlipFlags,
     ) -> Result<(), Error> {
+        self.page_flip_with_out_fence(planes, flip_flags, false)
+            .map(|_| ())
+    }
+
+    #[profiling::function]
+    pub(crate) fn page_flip_with_out_fence<'a>(
+        &self,
+        planes: impl IntoIterator<Item = PlaneState<'a>>,
+        flip_flags: PageFlipFlags,
+        request_out_fence: bool,
+    ) -> Result<Option<std::os::unix::io::OwnedFd>, Error> {
         match &*self.internal {
-            DrmSurfaceInternal::Atomic(surf) => surf.page_flip(planes, flip_flags),
+            DrmSurfaceInternal::Atomic(surf) => {
+                surf.page_flip_with_out_fence(planes, flip_flags, request_out_fence)
+            }
             DrmSurfaceInternal::Legacy(surf) => {
                 let fb = ensure_legacy_planes(self, planes)?;
-                surf.page_flip(fb, flip_flags)
+                surf.page_flip(fb, flip_flags)?;
+                Ok(None)
             }
         }
     }

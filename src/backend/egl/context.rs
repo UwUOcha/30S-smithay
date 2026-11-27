@@ -371,6 +371,20 @@ impl EGLContext {
     #[instrument(level = "trace", skip_all, parent = &self.span, err)]
     #[profiling::function]
     pub unsafe fn make_current(&self) -> Result<(), MakeCurrentError> {
+        if unsafe {
+            std::ptr::eq(ffi::egl::GetCurrentContext(), self.context as *const _)
+                && std::ptr::eq(
+                    ffi::egl::GetCurrentSurface(ffi::egl::DRAW as _),
+                    ffi::egl::NO_SURFACE,
+                )
+                && std::ptr::eq(
+                    ffi::egl::GetCurrentSurface(ffi::egl::READ as _),
+                    ffi::egl::NO_SURFACE,
+                )
+        } {
+            return Ok(());
+        }
+
         wrap_egl_call_bool(|| unsafe {
             ffi::egl::MakeCurrent(
                 **self.display.get_display_handle(),
@@ -411,6 +425,14 @@ impl EGLContext {
     ) -> Result<(), MakeCurrentError> {
         let draw_surface_ptr = draw_surface.surface.load(Ordering::SeqCst);
         let read_surface_ptr = read_surface.surface.load(Ordering::SeqCst);
+        if unsafe {
+            std::ptr::eq(ffi::egl::GetCurrentContext(), self.context as *const _)
+                && std::ptr::eq(ffi::egl::GetCurrentSurface(ffi::egl::DRAW as _), draw_surface_ptr)
+                && std::ptr::eq(ffi::egl::GetCurrentSurface(ffi::egl::READ as _), read_surface_ptr)
+        } {
+            return Ok(());
+        }
+
         wrap_egl_call_bool(|| unsafe {
             ffi::egl::MakeCurrent(
                 **self.display.get_display_handle(),

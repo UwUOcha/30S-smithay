@@ -358,6 +358,11 @@ pub trait Frame {
     /// Wait for a [`SyncPoint`] to be signaled
     fn wait(&mut self, sync: &sync::SyncPoint) -> Result<(), Self::Error>;
 
+    /// Track a Wayland [`Buffer`](utils::Buffer) read during this frame so that its explicit
+    /// sync release point can be tied to this frame's GPU completion fence on [`Frame::finish`].
+    #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+    fn track_wayland_buffer(&mut self, _buffer: &utils::Buffer) {}
+
     /// Finish this [`Frame`] returning any error that may happen during any cleanup.
     ///
     /// Dropping the frame instead may result in any of the following and is implementation dependent:

@@ -1,4 +1,9 @@
 #[cfg(feature = "backend_drm")]
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+
+#[cfg(feature = "backend_drm")]
+use crate::backend::renderer::sync::SyncPoint;
+#[cfg(feature = "backend_drm")]
 use crate::wayland::drm_syncobj::{DrmSyncPoint, DrmSyncobjCachedState};
 use crate::{
     backend::renderer::{
@@ -56,6 +61,83 @@ pub struct RendererSurfaceState {
 unsafe impl Send for RendererSurfaceState {}
 unsafe impl Sync for RendererSurfaceState {}
 
+#[cfg(feature = "backend_drm")]
+#[derive(Debug)]
+enum ReleaseFence {
+    SyncPoint(SyncPoint),
+    SyncFile(OwnedFd),
+}
+
+#[cfg(feature = "backend_drm")]
+impl ReleaseFence {
+    fn is_signaled(&self) -> bool {
+        match self {
+            ReleaseFence::SyncPoint(sync) => sync.is_reached(),
+            ReleaseFence::SyncFile(fd) => poll_sync_file(fd.as_fd(), 0),
+        }
+    }
+}
+
+#[cfg(feature = "backend_drm")]
+fn poll_sync_file(fd: std::os::fd::BorrowedFd<'_>, timeout_ms: i32) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if ret < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        return ret > 0;
+    }
+}
+
+#[cfg(feature = "backend_drm")]
+fn merge_sync_files(acc: Option<OwnedFd>, next: OwnedFd) -> Option<OwnedFd> {
+    let Some(first) = acc else {
+        return Some(next);
+    };
+
+    #[repr(C)]
+    struct SyncMergeData {
+        name: [u8; 32],
+        fd2: i32,
+        fence: i32,
+        flags: u32,
+        pad: u32,
+    }
+
+    const SYNC_IOC_MERGE: rustix::ioctl::Opcode =
+        rustix::ioctl::opcode::read_write::<SyncMergeData>(b'>', 3);
+
+    let mut data = SyncMergeData {
+        name: *b"smithay-release\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+        fd2: next.as_raw_fd(),
+        fence: -1,
+        flags: 0,
+        pad: 0,
+    };
+
+    let res = unsafe {
+        rustix::ioctl::ioctl(
+            first.as_fd(),
+            rustix::ioctl::Updater::<SYNC_IOC_MERGE, _>::new(&mut data),
+        )
+    };
+    if res.is_ok() && data.fence >= 0 {
+        Some(unsafe { OwnedFd::from_raw_fd(data.fence) })
+    } else {
+        // Fallback: wait on the first fence before dropping it so synchronization is preserved.
+        let _ = poll_sync_file(first.as_fd(), -1);
+        Some(next)
+    }
+}
+
 #[derive(Debug)]
 struct InnerBuffer {
     buffer: WlBuffer,
@@ -63,6 +145,8 @@ struct InnerBuffer {
     acquire_point: Option<DrmSyncPoint>,
     #[cfg(feature = "backend_drm")]
     release_point: Option<DrmSyncPoint>,
+    #[cfg(feature = "backend_drm")]
+    release_fences: Mutex<Vec<ReleaseFence>>,
 }
 
 impl Drop for InnerBuffer {
@@ -71,7 +155,41 @@ impl Drop for InnerBuffer {
         self.buffer.release();
         #[cfg(feature = "backend_drm")]
         if let Some(release_point) = &self.release_point {
-            if let Err(err) = release_point.signal() {
+            let fences = self.release_fences.get_mut().unwrap();
+            let mut merged_fd: Option<OwnedFd> = None;
+
+            for fence in fences.drain(..) {
+                match fence {
+                    ReleaseFence::SyncFile(fd) => {
+                        if !poll_sync_file(fd.as_fd(), 0) {
+                            merged_fd = merge_sync_files(merged_fd, fd);
+                        }
+                    }
+                    ReleaseFence::SyncPoint(sync) => {
+                        if sync.is_reached() {
+                            continue;
+                        }
+                        if let Some(fd) = sync.export() {
+                            merged_fd = merge_sync_files(merged_fd, fd);
+                        } else {
+                            let _ = sync.wait();
+                        }
+                    }
+                }
+            }
+
+            if let Some(fd) = merged_fd {
+                if let Err(err) = release_point.import_sync_file(fd.as_fd()) {
+                    tracing::warn!(
+                        "Failed to import sync file into release point, waiting on CPU: {}",
+                        err
+                    );
+                    let _ = poll_sync_file(fd.as_fd(), -1);
+                    if let Err(err) = release_point.signal() {
+                        tracing::error!("Failed to signal syncobj release point: {}", err);
+                    }
+                }
+            } else if let Err(err) = release_point.signal() {
                 tracing::error!("Failed to signal syncobj release point: {}", err);
             }
         }
@@ -94,6 +212,8 @@ impl Buffer {
                 acquire_point: None,
                 #[cfg(feature = "backend_drm")]
                 release_point: None,
+                #[cfg(feature = "backend_drm")]
+                release_fences: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -106,6 +226,7 @@ impl Buffer {
                 buffer,
                 acquire_point: Some(acquire_point),
                 release_point: Some(release_point),
+                release_fences: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -114,6 +235,37 @@ impl Buffer {
     #[allow(dead_code)]
     pub(crate) fn acquire_point(&self) -> Option<&DrmSyncPoint> {
         self.inner.acquire_point.as_ref()
+    }
+
+    #[cfg(feature = "backend_drm")]
+    pub(crate) fn has_release_point(&self) -> bool {
+        self.inner.release_point.is_some()
+    }
+
+    /// Attach a renderer [`SyncPoint`] that must complete before this buffer's explicit
+    /// sync release point is signaled.
+    #[cfg(feature = "backend_drm")]
+    pub fn add_release_sync(&self, sync: SyncPoint) {
+        if self.inner.release_point.is_some() && sync.contains_fence() {
+            let mut fences = self.inner.release_fences.lock().unwrap();
+            if fences.len() >= 4 {
+                fences.retain(|f| !f.is_signaled());
+            }
+            fences.push(ReleaseFence::SyncPoint(sync));
+        }
+    }
+
+    /// Attach a native DRM sync file fd (e.g. CRTC `OUT_FENCE_PTR`) that must complete
+    /// before this buffer's explicit sync release point is signaled.
+    #[cfg(feature = "backend_drm")]
+    pub fn add_release_sync_file(&self, fd: OwnedFd) {
+        if self.inner.release_point.is_some() {
+            let mut fences = self.inner.release_fences.lock().unwrap();
+            if fences.len() >= 4 {
+                fences.retain(|f| !f.is_signaled());
+            }
+            fences.push(ReleaseFence::SyncFile(fd));
+        }
     }
 }
 
@@ -173,6 +325,8 @@ impl RendererSurfaceState {
                             acquire_point: syncobj_state.acquire_point.take(),
                             #[cfg(feature = "backend_drm")]
                             release_point: syncobj_state.release_point.take(),
+                            #[cfg(feature = "backend_drm")]
+                            release_fences: Mutex::new(Vec::new()),
                         }),
                     });
                 }

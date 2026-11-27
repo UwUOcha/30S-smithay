@@ -2,6 +2,7 @@ use ffi::Gles2;
 
 use super::*;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
 
 /// A handle to a GLES texture
 ///
@@ -29,6 +30,7 @@ impl GlesTexture {
     ) -> GlesTexture {
         GlesTexture(Arc::new(GlesTextureInternal {
             texture: tex,
+            fbo: AtomicU32::new(0),
             sync: RwLock::default(),
             format: internal_format,
             has_alpha: !opaque,
@@ -123,6 +125,8 @@ impl TextureSync {
 #[derive(Debug)]
 pub(super) struct GlesTextureInternal {
     pub(super) texture: ffi::types::GLuint,
+    /// Cached FBO for unshared contexts (0 means none allocated yet).
+    pub(super) fbo: AtomicU32,
     pub(super) sync: RwLock<TextureSync>,
     pub(super) format: Option<ffi::types::GLenum>,
     pub(super) has_alpha: bool,
@@ -137,6 +141,12 @@ unsafe impl Sync for GlesTextureInternal {}
 
 impl Drop for GlesTextureInternal {
     fn drop(&mut self) {
+        let cached_fbo = *self.fbo.get_mut();
+        if cached_fbo != 0 {
+            let _ = self
+                .destruction_callback_sender
+                .send(CleanupResource::FramebufferObject(cached_fbo));
+        }
         let _ = self
             .destruction_callback_sender
             .send(CleanupResource::Texture(self.texture));
