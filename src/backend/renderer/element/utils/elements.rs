@@ -2,7 +2,7 @@
 
 use crate::{
     backend::renderer::{
-        Renderer,
+        PresentationMode, Renderer,
         element::{AsRenderElements, Element, Id, Kind, RenderElement, UnderlyingStorage},
         utils::{DamageSet, OpaqueRegions},
     },
@@ -90,6 +90,10 @@ impl<E: Element> Element for RescaleRenderElement<E> {
 
     fn is_framebuffer_effect(&self) -> bool {
         self.element.is_framebuffer_effect()
+    }
+
+    fn presentation_mode(&self) -> PresentationMode {
+        self.element.presentation_mode()
     }
 }
 
@@ -290,6 +294,10 @@ impl<E: Element> Element for CropRenderElement<E> {
     fn is_framebuffer_effect(&self) -> bool {
         self.element.is_framebuffer_effect()
     }
+
+    fn presentation_mode(&self) -> PresentationMode {
+        self.element.presentation_mode()
+    }
 }
 
 impl<R: Renderer, E: RenderElement<R>> RenderElement<R> for CropRenderElement<E> {
@@ -406,6 +414,10 @@ impl<E: Element> Element for RelocateRenderElement<E> {
 
     fn is_framebuffer_effect(&self) -> bool {
         self.element.is_framebuffer_effect()
+    }
+
+    fn presentation_mode(&self) -> PresentationMode {
+        self.element.presentation_mode()
     }
 }
 
