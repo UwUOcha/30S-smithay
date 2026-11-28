@@ -409,6 +409,18 @@ pub struct GlesRenderer {
     tex_program: GlesTexProgram,
     solid_program: GlesSolidProgram,
 
+    // optional active linear color pipeline hooks (set around linear FP16 render passes)
+    color_context: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    color_solid_transform: Option<fn(Color32F, &dyn std::any::Any) -> Color32F>,
+    default_tex_program_hook: Option<(GlesTexProgram, Vec<Uniform<'static>>)>,
+    surface_tex_program_resolver: Option<
+        fn(
+            &dyn std::any::Any,
+            Option<&dyn std::any::Any>,
+            &GlesRenderer,
+        ) -> Option<(GlesTexProgram, Vec<Uniform<'static>>)>,
+    >,
+
     // caches
     buffers: Vec<GlesBuffer>,
     dmabuf_cache: HashMap<WeakDmabuf, GlesTexture>,
@@ -442,6 +454,7 @@ pub struct GlesFrame<'frame, 'buffer> {
     transform: Transform,
     size: Size<i32, Physical>,
     tex_program_override: Option<(GlesTexProgram, Vec<Uniform<'static>>)>,
+    surface_color_data: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
     finished: AtomicBool,
     #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
     tracked_buffers: Vec<crate::backend::renderer::utils::Buffer>,
@@ -755,6 +768,10 @@ impl GlesRenderer {
 
             tex_program,
             solid_program,
+            color_context: None,
+            color_solid_transform: None,
+            default_tex_program_hook: None,
+            surface_tex_program_resolver: None,
             vbos,
             min_filter: TextureFilter::Linear,
             max_filter: TextureFilter::Linear,
@@ -894,6 +911,50 @@ impl GlesRenderer {
     /// Returns whether the underlying EGLContext is known to be a software renderer.
     pub fn is_software(&self) -> bool {
         self.is_software
+    }
+
+    /// Configures an active linear color pipeline for subsequent rendering on this `GlesRenderer`.
+    pub fn set_color_pipeline(
+        &mut self,
+        context: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+        solid_transform: Option<fn(Color32F, &dyn std::any::Any) -> Color32F>,
+        default_tex_program: Option<(GlesTexProgram, Vec<Uniform<'static>>)>,
+        surface_tex_program_resolver: Option<
+            fn(
+                &dyn std::any::Any,
+                Option<&dyn std::any::Any>,
+                &GlesRenderer,
+            ) -> Option<(GlesTexProgram, Vec<Uniform<'static>>)>,
+        >,
+    ) {
+        self.color_context = context;
+        self.color_solid_transform = solid_transform;
+        self.default_tex_program_hook = default_tex_program;
+        self.surface_tex_program_resolver = surface_tex_program_resolver;
+    }
+
+    /// Clears any active linear color pipeline hooks.
+    pub fn clear_color_pipeline(&mut self) {
+        self.color_context = None;
+        self.color_solid_transform = None;
+        self.default_tex_program_hook = None;
+        self.surface_tex_program_resolver = None;
+    }
+
+    /// Returns the currently active color-pipeline context, if any.
+    pub fn color_context(&self) -> Option<&std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        self.color_context.as_ref()
+    }
+
+    /// Returns `true` when linear FP16 color-managed compositing is active on this renderer.
+    pub fn is_color_pipeline_active(&self) -> bool {
+        self.color_context.is_some()
+    }
+
+    /// Returns a clone of the renderer's identity passthrough texture shader (bypasses any
+    /// default color-decoding hook when blitting textures that are already in linear scene space).
+    pub fn passthrough_tex_program(&self) -> GlesTexProgram {
+        self.tex_program.clone()
     }
 
     fn export_sync_point(&self) -> Option<SyncPoint> {
@@ -2366,6 +2427,7 @@ impl Renderer for GlesRenderer {
             transform,
             size: output_size,
             tex_program_override: None,
+            surface_color_data: None,
             finished: AtomicBool::new(false),
             #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
             tracked_buffers: Vec::new(),
@@ -2595,6 +2657,13 @@ impl Frame for GlesFrame<'_, '_> {
         }
     }
 
+    fn set_surface_color_data(
+        &mut self,
+        data: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) {
+        self.surface_color_data = data;
+    }
+
     #[profiling::function]
     fn finish(mut self) -> Result<SyncPoint, Self::Error> {
         self.finish_internal()
@@ -2681,6 +2750,21 @@ impl GlesFrame<'_, '_> {
         self.tex_program_override = None;
     }
 
+    /// Returns the active color-pipeline context on the underlying renderer, if any.
+    pub fn color_context(&self) -> Option<&std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        self.renderer.color_context()
+    }
+
+    /// Returns `true` when linear FP16 color-managed compositing is active.
+    pub fn is_color_pipeline_active(&self) -> bool {
+        self.renderer.is_color_pipeline_active()
+    }
+
+    /// Returns a clone of the identity passthrough texture shader (for already-linear buffers).
+    pub fn passthrough_tex_program(&self) -> GlesTexProgram {
+        self.renderer.passthrough_tex_program()
+    }
+
     /// Draw a solid color to the current target at the specified destination with the specified color.
     #[instrument(level = "trace", skip(self), parent = &self.span)]
     #[profiling::function]
@@ -2688,10 +2772,17 @@ impl GlesFrame<'_, '_> {
         &mut self,
         dest: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
-        color: Color32F,
+        mut color: Color32F,
     ) -> Result<(), GlesError> {
         if damage.is_empty() {
             return Ok(());
+        }
+
+        if let (Some(transform), Some(ctx)) = (
+            self.renderer.color_solid_transform,
+            self.renderer.color_context.as_deref(),
+        ) {
+            color = transform(color, ctx);
         }
 
         let mut mat = Mat3::IDENTITY;
@@ -2899,7 +2990,12 @@ impl GlesFrame<'_, '_> {
         // also have cleared the region previously anyway. In case we have
         // no opaque regions we can also short cut the logic a bit.
         let is_implicit_opaque = !texture.0.has_alpha && alpha == 1f32;
-        if is_implicit_opaque && program.is_none() && self.tex_program_override.is_none() {
+        if is_implicit_opaque
+            && program.is_none()
+            && self.tex_program_override.is_none()
+            && self.renderer.default_tex_program_hook.is_none()
+            && self.renderer.surface_tex_program_resolver.is_none()
+        {
             opaque_damage.extend_from_slice(damage);
         } else if alpha != 1f32 || opaque_regions.is_empty() {
             non_opaque_damage.extend_from_slice(damage);
@@ -3022,9 +3118,33 @@ impl GlesFrame<'_, '_> {
         } else {
             ffi::TEXTURE_2D
         };
+        let resolved_hook = if program.is_none() && self.tex_program_override.is_none() {
+            match (
+                self.renderer.surface_tex_program_resolver,
+                self.renderer.color_context.as_deref(),
+            ) {
+                (Some(resolver), Some(ctx)) => resolver(
+                    ctx,
+                    self.surface_color_data
+                        .as_deref()
+                        .map(|d| d as &dyn std::any::Any),
+                    self.renderer,
+                ),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let (tex_program, additional_uniforms) = program
             .map(|p| (p, additional_uniforms))
             .or_else(|| self.tex_program_override.as_ref().map(|(p, a)| (p, &**a)))
+            .or_else(|| resolved_hook.as_ref().map(|(p, a)| (p, &**a)))
+            .or_else(|| {
+                self.renderer
+                    .default_tex_program_hook
+                    .as_ref()
+                    .map(|(p, a)| (p, &**a))
+            })
             .unwrap_or((&self.renderer.tex_program, &[]));
         let program_variant = tex_program.variant_for_format(
             if !tex.0.is_external { tex.0.format } else { None },

@@ -575,6 +575,14 @@ pub trait Element {
         false
     }
 
+    /// Optional extra physical pixel margin around this element's geometry that
+    /// `capture_framebuffer` reads from the underlying framebuffer (for example,
+    /// a blur kernel halo). Used by `OutputDamageTracker` to detect changes in the
+    /// surrounding halo and keep underlying regions fresh before capture.
+    fn framebuffer_effect_margin(&self, _scale: Scale<f64>) -> i32 {
+        0
+    }
+
     /// Hint for DRM backend on how the element should be presented
     fn presentation_mode(&self) -> PresentationMode {
         PresentationMode::VSync
@@ -682,6 +690,10 @@ where
 
     fn is_framebuffer_effect(&self) -> bool {
         (*self).is_framebuffer_effect()
+    }
+
+    fn framebuffer_effect_margin(&self, scale: Scale<f64>) -> i32 {
+        (*self).framebuffer_effect_margin(scale)
     }
 
     fn presentation_mode(&self) -> PresentationMode {
@@ -803,6 +815,10 @@ impl<E: Element> Element for NamespacedElement<E> {
 
     fn is_framebuffer_effect(&self) -> bool {
         self.inner.is_framebuffer_effect()
+    }
+
+    fn framebuffer_effect_margin(&self, scale: Scale<f64>) -> i32 {
+        self.inner.framebuffer_effect_margin(scale)
     }
 
     fn presentation_mode(&self) -> PresentationMode {
@@ -1128,6 +1144,19 @@ macro_rules! render_elements_internal {
                         #[$meta]
                     )*
                     Self::$body(x) => $crate::render_elements_internal!(@call is_framebuffer_effect; x)
+                ),*,
+                Self::_GenericCatcher(_) => unreachable!(),
+            }
+        }
+
+        fn framebuffer_effect_margin(&self, scale: $crate::utils::Scale<f64>) -> i32 {
+            match self {
+                $(
+                    #[allow(unused_doc_comments)]
+                    $(
+                        #[$meta]
+                    )*
+                    Self::$body(x) => $crate::render_elements_internal!(@call framebuffer_effect_margin; x, scale)
                 ),*,
                 Self::_GenericCatcher(_) => unreachable!(),
             }
@@ -1833,6 +1862,10 @@ where
 
     fn is_framebuffer_effect(&self) -> bool {
         self.0.is_framebuffer_effect()
+    }
+
+    fn framebuffer_effect_margin(&self, scale: Scale<f64>) -> i32 {
+        self.0.framebuffer_effect_margin(scale)
     }
 
     fn presentation_mode(&self) -> PresentationMode {

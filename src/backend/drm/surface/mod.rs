@@ -18,6 +18,8 @@ use super::{
 };
 use crate::utils::DevPath;
 use crate::utils::{Buffer, Physical, Point, Rectangle, Transform};
+#[allow(unused_imports)]
+pub use atomic::DrmConnectorHdrProps;
 use atomic::AtomicDrmSurface;
 use legacy::LegacyDrmSurface;
 
@@ -348,6 +350,33 @@ impl DrmSurface {
                     Ok(())
                 }
             }
+        }
+    }
+
+    /// Sets connector HDR properties (`Colorspace` and `HDR_OUTPUT_METADATA`) to be applied
+    /// atomically on the next frame submission.
+    pub fn set_hdr_properties(
+        &self,
+        conn: connector::Handle,
+        colorspace: Option<u64>,
+        hdr_metadata_blob: Option<u64>,
+    ) -> Result<bool, Error> {
+        match &*self.internal {
+            DrmSurfaceInternal::Atomic(surf) => {
+                surf.set_hdr_properties(conn, colorspace, hdr_metadata_blob)
+            }
+            DrmSurfaceInternal::Legacy(_) => Err(Error::UnknownProperty {
+                handle: conn.into(),
+                name: "HDR_OUTPUT_METADATA",
+            }),
+        }
+    }
+
+    /// Returns `true` if connector HDR properties are pending atomic submission on the next flip.
+    pub fn has_pending_hdr_change(&self) -> bool {
+        match &*self.internal {
+            DrmSurfaceInternal::Atomic(surf) => surf.has_pending_hdr_change(),
+            DrmSurfaceInternal::Legacy(_) => false,
         }
     }
 

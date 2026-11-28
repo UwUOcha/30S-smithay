@@ -2132,6 +2132,13 @@ where
         self.frame.as_mut().unwrap().track_wayland_buffer(buffer);
     }
 
+    fn set_surface_color_data(
+        &mut self,
+        data: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) {
+        self.frame.as_mut().unwrap().set_surface_color_data(data);
+    }
+
     #[profiling::function]
     fn finish(mut self) -> Result<sync::SyncPoint, Self::Error> {
         self.finish_internal()

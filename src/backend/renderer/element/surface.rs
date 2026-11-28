@@ -241,6 +241,8 @@ pub struct WaylandSurfaceRenderElement<R: Renderer> {
     damage: DamageSnapshot<i32, BufferCoords>,
     opaque_regions: OpaqueRegions<i32, Logical>,
     texture: WaylandSurfaceTexture<R>,
+    allow_direct_scanout: bool,
+    color_data: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl<R: Renderer> fmt::Debug for WaylandSurfaceRenderElement<R> {
@@ -320,6 +322,8 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
                 .map(OpaqueRegions::from_slice)
                 .unwrap_or_default(),
             texture,
+            allow_direct_scanout: true,
+            color_data: None,
         })
     }
 
@@ -348,6 +352,21 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
     /// Get the buffer
     pub fn buffer(&self) -> &Buffer {
         &self.buffer
+    }
+
+    /// Controls whether this surface element may be directly scanned out onto a DRM plane.
+    pub fn set_allow_direct_scanout(&mut self, allow: bool) {
+        self.allow_direct_scanout = allow;
+    }
+
+    /// Attaches opaque per-surface color metadata forwarded to the renderer during `draw`.
+    pub fn set_color_data(&mut self, data: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>) {
+        self.color_data = data;
+    }
+
+    /// Returns attached per-surface color metadata, if any.
+    pub fn color_data(&self) -> Option<&std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        self.color_data.as_ref()
     }
 }
 
@@ -450,6 +469,9 @@ where
 {
     #[inline]
     fn underlying_storage(&self, _renderer: &mut R) -> Option<UnderlyingStorage<'_>> {
+        if !self.allow_direct_scanout {
+            return None;
+        }
         Some(UnderlyingStorage::Wayland(&self.buffer))
     }
 
@@ -464,9 +486,10 @@ where
         opaque_regions: &[Rectangle<i32, Physical>],
         _cache: Option<&UserDataMap>,
     ) -> Result<(), R::Error> {
-        match self.texture {
+        frame.set_surface_color_data(self.color_data.clone());
+        let res = match self.texture {
             WaylandSurfaceTexture::Texture(ref texture) => {
-                frame.render_texture_from_to(
+                let r = frame.render_texture_from_to(
                     texture,
                     src,
                     dst,
@@ -474,12 +497,16 @@ where
                     opaque_regions,
                     self.buffer_transform,
                     self.alpha,
-                )?;
-                #[cfg(feature = "backend_drm")]
-                frame.track_wayland_buffer(&self.buffer);
-                Ok(())
+                );
+                if r.is_ok() {
+                    #[cfg(feature = "backend_drm")]
+                    frame.track_wayland_buffer(&self.buffer);
+                }
+                r
             }
             WaylandSurfaceTexture::SolidColor(color) => frame.draw_solid(dst, damage, color * self.alpha),
-        }
+        };
+        frame.set_surface_color_data(None);
+        res
     }
 }

@@ -363,6 +363,9 @@ pub trait Frame {
     #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
     fn track_wayland_buffer(&mut self, _buffer: &utils::Buffer) {}
 
+    /// Sets per-surface opaque color metadata for the upcoming texture/solid draw call.
+    fn set_surface_color_data(&mut self, _data: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>) {}
+
     /// Finish this [`Frame`] returning any error that may happen during any cleanup.
     ///
     /// Dropping the frame instead may result in any of the following and is implementation dependent:

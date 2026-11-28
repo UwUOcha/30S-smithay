@@ -1788,6 +1788,53 @@ where
         R: Renderer + Bind<Dmabuf>,
         R::TextureId: Texture + 'static,
     {
+        self.render_frame_with(
+            renderer,
+            elements,
+            clear_color,
+            frame_flags,
+            presentation_mode,
+            |renderer, damage_tracker, dmabuf, age, elements, clear_color| {
+                let mut framebuffer = renderer
+                    .bind(dmabuf)
+                    .map_err(OutputDamageTrackerError::Rendering)?;
+                damage_tracker.render_output(renderer, &mut framebuffer, age, elements, clear_color)
+            },
+        )
+    }
+
+    /// Render the next frame with a custom primary-plane compositing hook.
+    ///
+    /// Plane assignment and direct scan-out run normally first; `render_fn` is invoked only when
+    /// primary-plane GPU compositing is required (allowing e.g. a linear FP16 scene buffer plus
+    /// output finalize / PQ / dithering pass).
+    #[instrument(level = "trace", parent = &self.span, skip_all)]
+    #[profiling::function]
+    pub fn render_frame_with<'a, R, E, FRender>(
+        &mut self,
+        renderer: &mut R,
+        elements: &'a [E],
+        clear_color: impl Into<Color32F>,
+        frame_flags: FrameFlags,
+        presentation_mode: PresentationMode,
+        render_fn: FRender,
+    ) -> Result<RenderFrameResult<'a, A::Buffer, F::Framebuffer, E>, RenderFrameErrorType<A, F, R>>
+    where
+        E: RenderElement<R>,
+        R: Renderer + Bind<Dmabuf>,
+        R::TextureId: Texture + 'static,
+        FRender: for<'b> FnOnce(
+            &mut R,
+            &'b mut OutputDamageTracker,
+            &mut Dmabuf,
+            usize,
+            &[DrmRenderElements<'a, R, E>],
+            Color32F,
+        ) -> Result<
+            crate::backend::renderer::damage::RenderOutputResult<'b>,
+            OutputDamageTrackerError<R::Error>,
+        >,
+    {
         let mut clear_color = clear_color.into();
 
         if !self.surface.is_active() {
@@ -1800,10 +1847,12 @@ where
         // any already acquired slot back to the swapchain
         std::mem::drop(self.next_frame.take());
 
-        // If a commit is pending we may still be able to just use a previous
-        // state, but we want to queue a frame so we just fake the damage to
-        // make sure queue_frame won't be skipped because of no damage
-        let allow_partial_update = !self.reset_pending && !self.surface.commit_pending();
+        // If a commit or HDR connector property update is pending we want to force a full
+        // redraw and prevent async flips so the new wire color space and framebuffer land
+        // atomically in one commit.
+        let allow_partial_update = !self.reset_pending
+            && !self.surface.commit_pending()
+            && !self.surface.has_pending_hdr_change();
 
         let (current_size, output_scale, output_transform) = (&self.output_mode_source)
             .try_into()
@@ -2344,12 +2393,14 @@ where
                 )
                 .collect::<Vec<_>>();
 
-            let mut framebuffer = renderer
-                .bind(&mut dmabuf)
-                .map_err(|err| RenderFrameError::RenderFrame(OutputDamageTrackerError::Rendering(err)))?;
-            let render_res =
-                self.damage_tracker
-                    .render_output(renderer, &mut framebuffer, age, &elements, clear_color);
+            let render_res = render_fn(
+                renderer,
+                &mut self.damage_tracker,
+                &mut dmabuf,
+                age,
+                &elements,
+                clear_color,
+            );
 
             // restore the renderer debug flags
             renderer.set_debug_flags(renderer_debug_flags);
@@ -3059,6 +3110,29 @@ where
     /// used without a modeset on the attached connectors.
     pub fn use_vrr(&mut self, vrr: bool) -> FrameResult<(), A, F> {
         self.surface.use_vrr(vrr).map_err(FrameError::DrmError)
+    }
+
+    /// Sets connector HDR properties (`Colorspace` and `HDR_OUTPUT_METADATA`) to be committed
+    /// atomically on the next frame.
+    pub fn set_hdr_properties(
+        &mut self,
+        conn: connector::Handle,
+        colorspace: Option<u64>,
+        hdr_metadata_blob: Option<u64>,
+    ) -> FrameResult<bool, A, F> {
+        let needs_modeset = self
+            .surface
+            .set_hdr_properties(conn, colorspace, hdr_metadata_blob)
+            .map_err(FrameError::DrmError)?;
+        // Force a fresh redraw so the first frame after an HDR switch renders in the new space.
+        self.reset_pending = true;
+        self.swapchain.reset_buffers();
+        Ok(needs_modeset)
+    }
+
+    /// Returns `true` if connector HDR properties are pending submission on the next flip.
+    pub fn has_pending_hdr_change(&self) -> bool {
+        self.surface.has_pending_hdr_change()
     }
 
     /// Set the [`DebugFlags`] to use

@@ -92,6 +92,15 @@ impl<E: Element> Element for RescaleRenderElement<E> {
         self.element.is_framebuffer_effect()
     }
 
+    fn framebuffer_effect_margin(&self, scale: Scale<f64>) -> i32 {
+        let margin = self.element.framebuffer_effect_margin(scale);
+        if margin <= 0 {
+            0
+        } else {
+            ((margin as f64) * self.scale.x.max(self.scale.y)).ceil() as i32
+        }
+    }
+
     fn presentation_mode(&self) -> PresentationMode {
         self.element.presentation_mode()
     }
@@ -295,6 +304,10 @@ impl<E: Element> Element for CropRenderElement<E> {
         self.element.is_framebuffer_effect()
     }
 
+    fn framebuffer_effect_margin(&self, scale: Scale<f64>) -> i32 {
+        self.element.framebuffer_effect_margin(scale)
+    }
+
     fn presentation_mode(&self) -> PresentationMode {
         self.element.presentation_mode()
     }
@@ -414,6 +427,10 @@ impl<E: Element> Element for RelocateRenderElement<E> {
 
     fn is_framebuffer_effect(&self) -> bool {
         self.element.is_framebuffer_effect()
+    }
+
+    fn framebuffer_effect_margin(&self, scale: Scale<f64>) -> i32 {
+        self.element.framebuffer_effect_margin(scale)
     }
 
     fn presentation_mode(&self) -> PresentationMode {

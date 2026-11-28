@@ -7,9 +7,7 @@ use drm::control::{
     plane, property,
 };
 
-#[cfg(debug_assertions)]
-use std::collections::HashMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 #[cfg(debug_assertions)]
 use std::fmt;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
@@ -38,6 +36,15 @@ use tracing::{debug, info, info_span, instrument, trace, warn};
 
 use super::{PlaneConfig, PlaneState, VrrSupport};
 
+/// Connector-level HDR properties applied atomically with page flips or commits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DrmConnectorHdrProps {
+    /// Raw enum value for the connector's `Colorspace` property.
+    pub colorspace: Option<u64>,
+    /// Blob ID for the connector's `HDR_OUTPUT_METADATA` property (`0` clears metadata).
+    pub hdr_metadata_blob: Option<u64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct State {
     pub active: bool,
@@ -45,6 +52,7 @@ pub struct State {
     pub blob: property::Value<'static>,
     pub vrr: bool,
     pub connectors: HashSet<connector::Handle>,
+    pub hdr_props: HashMap<connector::Handle, DrmConnectorHdrProps>,
 }
 
 impl PartialEq for State {
@@ -54,6 +62,7 @@ impl PartialEq for State {
             && self.mode == other.mode
             && self.vrr == other.vrr
             && self.connectors == other.connectors
+            && self.hdr_props == other.hdr_props
     }
 }
 
@@ -100,22 +109,36 @@ impl State {
         //
         // If they don't match, `commit_pending` will return true and they will be changed on the next `commit`.
         let mut current_connectors = HashSet::new();
+        let mut current_hdr_props = HashMap::new();
         // make sure the mapping is up to date
         map_props(fd, res_handles.connectors(), &mut prop_mapping.connectors)?;
         for conn in res_handles.connectors() {
             let crtc_prop = prop_mapping.conn_prop_handle(*conn, "CRTC_ID")?;
+            let colorspace_prop = prop_mapping.conn_prop_handle(*conn, "Colorspace").ok();
+            let hdr_meta_prop = prop_mapping.conn_prop_handle(*conn, "HDR_OUTPUT_METADATA").ok();
             if let (Ok(crtc_prop_info), Ok(props)) = (fd.get_property(crtc_prop), fd.get_properties(*conn)) {
                 let (ids, vals) = props.as_props_and_values();
+                let mut attached = false;
+                let mut hdr = DrmConnectorHdrProps::default();
                 for (&id, &val) in ids.iter().zip(vals.iter()) {
                     if id == crtc_prop {
                         if let property::Value::CRTC(Some(conn_crtc)) =
                             crtc_prop_info.value_type().convert_value(val)
                         {
                             if conn_crtc == crtc {
-                                current_connectors.insert(*conn);
+                                attached = true;
                             }
                         }
-                        break;
+                    } else if Some(id) == colorspace_prop {
+                        hdr.colorspace = Some(val);
+                    } else if Some(id) == hdr_meta_prop {
+                        hdr.hdr_metadata_blob = Some(val);
+                    }
+                }
+                if attached {
+                    current_connectors.insert(*conn);
+                    if hdr.colorspace.is_some() || hdr.hdr_metadata_blob.is_some() {
+                        current_hdr_props.insert(*conn, hdr);
                     }
                 }
             }
@@ -151,6 +174,7 @@ impl State {
             // If we don't know the VRR state, the driver doesn't support the property
             vrr: vrr.unwrap_or(false),
             connectors: current_connectors,
+            hdr_props: current_hdr_props,
         })
     }
 
@@ -158,6 +182,7 @@ impl State {
         self.mode = unsafe { std::mem::zeroed() };
         self.blob = property::Value::Unknown(0);
         self.connectors.clear();
+        self.hdr_props.clear();
         self.active = false;
         self.vrr = false;
     }
@@ -173,6 +198,7 @@ pub struct AtomicDrmSurface {
     prop_mapping: Arc<RwLock<PropMapping>>,
     state: RwLock<State>,
     pending: RwLock<State>,
+    hdr_dirty: AtomicBool,
     pub(super) span: tracing::Span,
     supports_async_page_flips: bool,
 }
@@ -210,6 +236,7 @@ impl AtomicDrmSurface {
             blob,
             vrr: false,
             connectors: connectors.iter().copied().collect(),
+            hdr_props: state.hdr_props.clone(),
         };
 
         drop(_guard);
@@ -223,6 +250,7 @@ impl AtomicDrmSurface {
             prop_mapping,
             state: RwLock::new(state),
             pending: RwLock::new(pending),
+            hdr_dirty: AtomicBool::new(false),
             span,
             supports_async_page_flips,
         };
@@ -370,6 +398,7 @@ impl AtomicDrmSurface {
                 &connectors,
                 [],
                 [&plane_state],
+                &pending.hdr_props,
                 false,
             )?;
             self.fd
@@ -430,6 +459,7 @@ impl AtomicDrmSurface {
             &connectors,
             [&conn],
             [&plane_state],
+            &pending.hdr_props,
             false,
         )?;
         self.fd
@@ -488,6 +518,7 @@ impl AtomicDrmSurface {
             &conns,
             removed,
             [&plane_state],
+            &pending.hdr_props,
             false,
         )?;
 
@@ -543,6 +574,7 @@ impl AtomicDrmSurface {
             pending.connectors.iter(),
             [],
             [&plane_state],
+            &pending.hdr_props,
             false,
         )?;
         if let Err(err) = self
@@ -667,6 +699,7 @@ impl AtomicDrmSurface {
             &pending.connectors,
             &[],
             [&plane_config],
+            &pending.hdr_props,
             false,
         )?;
 
@@ -693,6 +726,103 @@ impl AtomicDrmSurface {
 
         pending.vrr = value;
         Ok(())
+    }
+
+    pub fn has_pending_hdr_change(&self) -> bool {
+        self.hdr_dirty.load(Ordering::SeqCst)
+    }
+
+    /// Sets connector HDR properties (`Colorspace` and `HDR_OUTPUT_METADATA`) to be committed
+    /// atomically with the next frame.
+    ///
+    /// Tests a non-modesetting atomic commit first (supported by NVIDIA DRM and modern kernels)
+    /// and falls back to `ALLOW_MODESET` if the driver requires a modeset. Returns `Ok(true)` if
+    /// a modeset commit is now pending, or `Ok(false)` if the change will be applied seamlessly on
+    /// the next page flip.
+    pub fn set_hdr_properties(
+        &self,
+        conn: connector::Handle,
+        colorspace: Option<u64>,
+        hdr_metadata_blob: Option<u64>,
+    ) -> Result<bool, Error> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(Error::DeviceInactive);
+        }
+
+        self.ensure_props_known(&[conn])?;
+
+        let new_props = DrmConnectorHdrProps {
+            colorspace,
+            hdr_metadata_blob,
+        };
+
+        let mut current = self.state.write().unwrap();
+        let mut pending = self.pending.write().unwrap();
+
+        if pending.hdr_props.get(&conn) == Some(&new_props)
+            && current.hdr_props.get(&conn) == Some(&new_props)
+            && !self.hdr_dirty.load(Ordering::SeqCst)
+        {
+            return Ok(false);
+        }
+
+        let prop_mapping = self.prop_mapping.read().unwrap();
+        let mut test_hdr_props = pending.hdr_props.clone();
+        test_hdr_props.insert(conn, new_props);
+
+        let test_buffer = self.create_test_buffer(pending.mode.size(), self.plane)?;
+        let plane_config = PlaneState {
+            handle: self.plane,
+            config: Some(PlaneConfig {
+                src: Rectangle::from_size(pending.mode.size().into()).to_f64(),
+                dst: Rectangle::from_size(
+                    (pending.mode.size().0 as i32, pending.mode.size().1 as i32).into(),
+                ),
+                transform: Transform::Normal,
+                alpha: 1.0,
+                damage_clips: None,
+                fb: test_buffer.fb,
+                fence: None,
+            }),
+        };
+
+        let req = AtomicRequest::build_request(
+            &prop_mapping,
+            self.crtc,
+            Some(pending.blob),
+            pending.vrr,
+            &pending.connectors,
+            &[],
+            [&plane_config],
+            &test_hdr_props,
+            false,
+        )?;
+
+        if *current == *pending {
+            // Try a non-modesetting transition first so HDR switches without display blanking.
+            if self
+                .fd
+                .atomic_commit(AtomicCommitFlags::TEST_ONLY, req.build()?)
+                .is_ok()
+            {
+                pending.hdr_props = test_hdr_props.clone();
+                current.hdr_props = test_hdr_props;
+                self.hdr_dirty.store(true, Ordering::SeqCst);
+                return Ok(false);
+            }
+        }
+
+        // Fall back to ALLOW_MODESET if the driver requires a modeset for Colorspace/HDR changes.
+        self.fd
+            .atomic_commit(
+                AtomicCommitFlags::ALLOW_MODESET | AtomicCommitFlags::TEST_ONLY,
+                req.build()?,
+            )
+            .map_err(|_| Error::TestFailed(self.crtc))?;
+
+        pending.hdr_props = test_hdr_props;
+        self.hdr_dirty.store(true, Ordering::SeqCst);
+        Ok(true)
     }
 
     pub fn commit_pending(&self) -> bool {
@@ -732,6 +862,15 @@ impl AtomicDrmSurface {
         let removed = current_conns.difference(&pending_conns);
         let prop_mapping = self.prop_mapping.read().unwrap();
 
+        let empty_hdr = HashMap::new();
+        let hdr_props = if async_commit {
+            &empty_hdr
+        } else if pending.hdr_props != current.hdr_props || self.hdr_dirty.load(Ordering::SeqCst) {
+            &pending.hdr_props
+        } else {
+            &empty_hdr
+        };
+
         let req = AtomicRequest::build_request(
             &prop_mapping,
             self.crtc,
@@ -740,6 +879,7 @@ impl AtomicDrmSurface {
             &pending_conns,
             removed,
             &*planes,
+            hdr_props,
             async_commit,
         )?;
 
@@ -841,6 +981,7 @@ impl AtomicDrmSurface {
                 &pending_conns,
                 removed,
                 &*planes,
+                &pending.hdr_props,
                 false,
             )?;
 
@@ -898,6 +1039,7 @@ impl AtomicDrmSurface {
 
         if result.is_ok() {
             *current = pending.clone();
+            self.hdr_dirty.store(false, Ordering::SeqCst);
             for plane in planes.iter() {
                 if plane.config.is_some() {
                     used_planes.insert(plane.handle);
@@ -931,10 +1073,17 @@ impl AtomicDrmSurface {
         flip_flags: PageFlipFlags,
         request_out_fence: bool,
     ) -> Result<Option<OwnedFd>, Error> {
-        let flip_flags = self.flip_flags(flip_flags);
+        let mut flip_flags = self.flip_flags(flip_flags);
 
         if !self.active.load(Ordering::SeqCst) {
             return Err(Error::DeviceInactive);
+        }
+
+        let hdr_dirty = self.hdr_dirty.load(Ordering::SeqCst);
+        if hdr_dirty {
+            // Connector property updates (Colorspace / HDR_OUTPUT_METADATA) are forbidden on
+            // async page flips; force a synchronous vsync atomic flip for the transition frame.
+            flip_flags.remove(AtomicCommitFlags::PAGE_FLIP_ASYNC);
         }
 
         let is_async = flip_flags.contains(AtomicCommitFlags::PAGE_FLIP_ASYNC);
@@ -943,16 +1092,25 @@ impl AtomicDrmSurface {
 
         // page flips work just like commits with fewer parameters..
         let prop_mapping = self.prop_mapping.read().unwrap();
+        let current = self.state.read().unwrap();
+        let empty_hdr = HashMap::new();
+        let hdr_props = if hdr_dirty {
+            &current.hdr_props
+        } else {
+            &empty_hdr
+        };
         let mut req = AtomicRequest::build_request(
             &prop_mapping,
             self.crtc,
             None,
-            self.state.read().unwrap().vrr,
+            current.vrr,
             [],
             [],
             &*planes,
+            hdr_props,
             is_async,
         )?;
+        drop(current);
 
         let mut out_fence_fd: i32 = -1;
         if request_out_fence && !is_async {
@@ -982,6 +1140,9 @@ impl AtomicDrmSurface {
             });
 
         if res.is_ok() {
+            if hdr_dirty {
+                self.hdr_dirty.store(false, Ordering::SeqCst);
+            }
             for plane in planes.iter() {
                 if plane.config.is_some() {
                     used_planes.insert(plane.handle);
@@ -1218,9 +1379,42 @@ impl<'a> AtomicRequest<'a> {
         Ok(())
     }
 
+    fn set_connector_hdr(
+        &mut self,
+        conn: connector::Handle,
+        hdr: &DrmConnectorHdrProps,
+    ) -> Result<(), Error> {
+        let connector_props = self.connector_props.entry(conn).or_default();
+        if let Some(cs) = hdr.colorspace {
+            if self.mapping.conn_prop_handle(conn, "Colorspace").is_ok() {
+                connector_props.insert("Colorspace", property::Value::Unknown(cs));
+            }
+        }
+        if let Some(blob) = hdr.hdr_metadata_blob {
+            if self
+                .mapping
+                .conn_prop_handle(conn, "HDR_OUTPUT_METADATA")
+                .is_ok()
+            {
+                connector_props.insert("HDR_OUTPUT_METADATA", property::Value::Blob(blob));
+            }
+        }
+        Ok(())
+    }
+
     fn reset_connector(&mut self, conn: connector::Handle) -> Result<(), Error> {
         let connector_props = self.connector_props.entry(conn).or_default();
         connector_props.insert("CRTC_ID", property::Value::CRTC(None));
+        if self.mapping.conn_prop_handle(conn, "Colorspace").is_ok() {
+            connector_props.insert("Colorspace", property::Value::Unknown(0));
+        }
+        if self
+            .mapping
+            .conn_prop_handle(conn, "HDR_OUTPUT_METADATA")
+            .is_ok()
+        {
+            connector_props.insert("HDR_OUTPUT_METADATA", property::Value::Blob(0));
+        }
         Ok(())
     }
 
@@ -1432,12 +1626,40 @@ impl<'a> AtomicRequest<'a> {
         Ok(())
     }
 
+    fn set_connector_hdr(
+        &mut self,
+        conn: connector::Handle,
+        hdr: &DrmConnectorHdrProps,
+    ) -> Result<(), Error> {
+        if let Some(cs) = hdr.colorspace {
+            if let Ok(prop) = self.mapping.conn_prop_handle(conn, "Colorspace") {
+                self.request
+                    .add_property(conn, prop, property::Value::Unknown(cs));
+            }
+        }
+        if let Some(blob) = hdr.hdr_metadata_blob {
+            if let Ok(prop) = self.mapping.conn_prop_handle(conn, "HDR_OUTPUT_METADATA") {
+                self.request
+                    .add_property(conn, prop, property::Value::Blob(blob));
+            }
+        }
+        Ok(())
+    }
+
     fn reset_connector(&mut self, conn: connector::Handle) -> Result<(), Error> {
         self.request.add_property(
             conn,
             self.mapping.conn_prop_handle(conn, "CRTC_ID")?,
             property::Value::CRTC(None),
         );
+        if let Ok(prop) = self.mapping.conn_prop_handle(conn, "Colorspace") {
+            self.request
+                .add_property(conn, prop, property::Value::Unknown(0));
+        }
+        if let Ok(prop) = self.mapping.conn_prop_handle(conn, "HDR_OUTPUT_METADATA") {
+            self.request
+                .add_property(conn, prop, property::Value::Blob(0));
+        }
         Ok(())
     }
 
@@ -1709,6 +1931,7 @@ impl<'a> AtomicRequest<'a> {
 }
 
 impl<'a> AtomicRequest<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn build_request(
         mapping: &'a PropMapping,
         crtc: crtc::Handle,
@@ -1717,6 +1940,7 @@ impl<'a> AtomicRequest<'a> {
         connectors: impl IntoIterator<Item = &'a connector::Handle>,
         removed_connectors: impl IntoIterator<Item = &'a connector::Handle>,
         planes: impl IntoIterator<Item = &'a PlaneState<'a>>,
+        hdr_props: &HashMap<connector::Handle, DrmConnectorHdrProps>,
         skip_empty_in_fence: bool,
     ) -> Result<AtomicRequest<'a>, Error> {
         let mut req = AtomicRequest::new(mapping);
@@ -1727,6 +1951,11 @@ impl<'a> AtomicRequest<'a> {
         // for every connector that is new, we need to set our crtc_id
         for conn in connectors {
             req.set_connector(*conn, crtc)?;
+        }
+
+        // Apply pending connector HDR properties (Colorspace / HDR_OUTPUT_METADATA).
+        for (conn, hdr) in hdr_props {
+            req.set_connector_hdr(*conn, hdr)?;
         }
 
         // for every connector that got removed, we need to set no crtc_id.

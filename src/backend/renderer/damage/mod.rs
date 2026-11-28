@@ -370,6 +370,33 @@ impl OutputDamageTracker {
         self.render_output_internal(renderer, framebuffer, &render_elements, clear_color, states)
     }
 
+    /// Render an incremental scene while reporting full output damage when a
+    /// later, output-wide postprocess changed independently of its inputs.
+    /// Leave the scene damage history and effect caches untouched.
+    pub fn render_output_for_postprocess<E, R>(
+        &mut self,
+        renderer: &mut R,
+        framebuffer: &mut R::Framebuffer<'_>,
+        age: usize,
+        elements: &[E],
+        clear_color: Color32F,
+        full_output_damage: Option<Rectangle<i32, Physical>>,
+    ) -> Result<RenderOutputResult<'_>, Error<R::Error>>
+    where
+        E: RenderElement<R>,
+        R: Renderer,
+        R::TextureId: Texture,
+    {
+        let Some(full) = full_output_damage else {
+            return self.render_output(renderer, framebuffer, age, elements, clear_color);
+        };
+        let RenderOutputResult { sync, states, .. } =
+            self.render_output(renderer, framebuffer, age, elements, clear_color)?;
+        self.damage.clear();
+        self.damage.push(full);
+        Ok(RenderOutputResult { sync, states, damage: Some(&self.damage) })
+    }
+
     /// Render this output with the provided [`Renderer`] and provided states.
     ///
     /// Note: This is meant for cases, where rendering should happen with a different
@@ -687,6 +714,7 @@ impl OutputDamageTracker {
         }
 
         // for backdrop elements check if anything below them changed and add full-damage, if it did.
+        let mut halo_damage = Vec::new();
         for (z_index, element) in render_elements
             .iter()
             .enumerate()
@@ -706,6 +734,16 @@ impl OutputDamageTracker {
             let element_geometry = element.geometry(output_scale);
             // SAFETY: render_elements only contains elements overlapping with the output geometry
             let intersection = element_geometry.intersection(output_geo).unwrap();
+            let margin = element.framebuffer_effect_margin(output_scale);
+            let capture_intersection = if margin > 0 {
+                let expanded = Rectangle::new(
+                    element_geometry.loc - crate::utils::Point::from((margin, margin)),
+                    element_geometry.size + Size::from((margin * 2, margin * 2)),
+                );
+                expanded.intersection(output_geo).unwrap_or(intersection)
+            } else {
+                intersection
+            };
             let element_state = element_render_states.states.get_mut(element.id()).unwrap();
             let with_element_state = with_states
                 .as_ref()
@@ -717,22 +755,27 @@ impl OutputDamageTracker {
                     .damage
                     .iter()
                     .skip(damage_index)
-                    .any(|d| d.overlaps(intersection))
+                    .any(|d| d.overlaps(capture_intersection))
             {
                 element_state.needs_capture = true;
                 self.damage.push(intersection);
-                // also drop all opaque regions on top, so they don't block re-drawing below the blur element
+                if capture_intersection != intersection {
+                    halo_damage.push(capture_intersection);
+                }
+                // also drop all opaque regions on top of the capture halo, so they don't block
+                // re-drawing elements below the blur before `capture_framebuffer` runs.
                 for region in self.opaque_regions.iter_mut().take(opaque_regions_index) {
                     // we want to leave `self.opaque_regions_index` intact,
                     // fixing it up would be very involved, so lets do the next best thing
                     // and keep at least part of the opaque region, if possible.
-                    *region = Rectangle::subtract_rect(*region, intersection)
+                    *region = Rectangle::subtract_rect(*region, capture_intersection)
                         .into_iter()
                         .next()
                         .unwrap_or_default();
                 }
             }
         }
+        self.damage.extend(halo_damage);
 
         // That is all completely new damage, which we need to store for subsequent renders
         let mut new_damage = self.damage.clone();
