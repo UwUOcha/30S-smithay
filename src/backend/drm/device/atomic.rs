@@ -28,6 +28,23 @@ pub struct PropMapping {
     pub connectors: HashMap<connector::Handle, HashMap<String, property::Handle>>,
     pub crtcs: HashMap<crtc::Handle, HashMap<String, property::Handle>>,
     pub planes: HashMap<plane::Handle, HashMap<String, property::Handle>>,
+    /// Raw values of the planes' `COLOR_ENCODING` / `COLOR_RANGE` enums, for planes having them
+    pub plane_yuv: HashMap<plane::Handle, PlaneYuvEnums>,
+}
+
+/// Raw enum values a plane accepts for its YCbCr `COLOR_ENCODING` and `COLOR_RANGE` properties
+#[derive(Clone, Debug, Default)]
+pub struct PlaneYuvEnums {
+    /// `COLOR_ENCODING` = "ITU-R BT.601 YCbCr"
+    pub bt601: Option<u64>,
+    /// `COLOR_ENCODING` = "ITU-R BT.709 YCbCr"
+    pub bt709: Option<u64>,
+    /// `COLOR_ENCODING` = "ITU-R BT.2020 YCbCr"
+    pub bt2020: Option<u64>,
+    /// `COLOR_RANGE` = "YCbCr limited range"
+    pub limited: Option<u64>,
+    /// `COLOR_RANGE` = "YCbCr full range"
+    pub full: Option<u64>,
 }
 
 impl PropMapping {
@@ -134,6 +151,8 @@ impl AtomicDrmDevice {
         map_props(&dev.fd, res_handles.connectors(), &mut mapping.connectors)?;
         map_props(&dev.fd, res_handles.crtcs(), &mut mapping.crtcs)?;
         map_props(&dev.fd, &planes, &mut mapping.planes)?;
+        let plane_yuv = map_plane_yuv_enums(&dev.fd, &mapping.planes);
+        mapping.plane_yuv = plane_yuv;
 
         dev.old_state = old_state;
         trace!("Mapping: {:#?}", mapping);
@@ -303,6 +322,43 @@ where
                 source,
             })
         })
+}
+
+/// Looks up the raw values of the YCbCr `COLOR_ENCODING` / `COLOR_RANGE` plane enums.
+fn map_plane_yuv_enums<D: ControlDevice>(
+    fd: &D,
+    planes: &HashMap<plane::Handle, HashMap<String, property::Handle>>,
+) -> HashMap<plane::Handle, PlaneYuvEnums> {
+    let enum_value = |prop: Option<&property::Handle>, name: &str| -> Option<u64> {
+        let info = fd.get_property(*prop?).ok()?;
+        let property::ValueType::Enum(values) = info.value_type() else {
+            return None;
+        };
+        let (_, values) = values.values();
+        values
+            .iter()
+            .find(|value| value.name().to_bytes() == name.as_bytes())
+            .map(|value| value.value())
+    };
+
+    planes
+        .iter()
+        .filter_map(|(plane, props)| {
+            let encoding = props.get("COLOR_ENCODING");
+            let range = props.get("COLOR_RANGE");
+            if encoding.is_none() && range.is_none() {
+                return None;
+            }
+            let enums = PlaneYuvEnums {
+                bt601: enum_value(encoding, "ITU-R BT.601 YCbCr"),
+                bt709: enum_value(encoding, "ITU-R BT.709 YCbCr"),
+                bt2020: enum_value(encoding, "ITU-R BT.2020 YCbCr"),
+                limited: enum_value(range, "YCbCr limited range"),
+                full: enum_value(range, "YCbCr full range"),
+            };
+            Some((*plane, enums))
+        })
+        .collect()
 }
 
 /// Create a mapping of property names and handles for given handles of a given drm resource type.

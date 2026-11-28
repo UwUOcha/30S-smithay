@@ -50,6 +50,101 @@ pub(crate) struct DmabufInternal {
     /// This is inferred from client apis, however there is no kernel api or guarantee this is correct
     #[cfg(feature = "backend_drm")]
     node: Mutex<Option<DrmNode>>,
+    /// How a YCbCr buffer is to be converted to RGB on import
+    yuv_hints: std::sync::Mutex<YuvConversionHints>,
+}
+
+/// YCbCr matrix coefficients of a buffer (ITU-T H.273 `MatrixCoefficients`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum YuvColorSpace {
+    /// ITU-R BT.601
+    Bt601,
+    /// ITU-R BT.709
+    Bt709,
+    /// ITU-R BT.2020 non-constant luminance
+    Bt2020,
+}
+
+/// Quantization range of a YCbCr buffer
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum YuvRange {
+    /// Full range: Y and CbCr span the whole code range
+    Full,
+    /// Limited ("narrow", "TV") range: Y in 16..=235, CbCr in 16..=240 (8 bit)
+    Limited,
+}
+
+/// Position of subsampled chroma samples relative to luma samples along one axis
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChromaSiting {
+    /// Co-sited with the first luma sample
+    Cosited,
+    /// Midway between two luma samples
+    Midpoint,
+}
+
+/// Whether `format` stores YCbCr rather than RGB samples
+pub const fn is_yuv_format(format: Fourcc) -> bool {
+    use Fourcc::*;
+    matches!(
+        format,
+        Ayuv | Nv12
+            | Nv15
+            | Nv16
+            | Nv21
+            | Nv24
+            | Nv42
+            | Nv61
+            | P010
+            | P012
+            | P016
+            | P210
+            | Q410
+            | Uyvy
+            | Vuy101010
+            | Vuy888
+            | Vyuy
+            | Xvyu12_16161616
+            | Xvyu16161616
+            | Xvyu2101010
+            | Xyuv8888
+            | Y210
+            | Y212
+            | Y216
+            | Y410
+            | Y412
+            | Y416
+            | Yuv410
+            | Yuv411
+            | Yuv420
+            | Yuv420_10bit
+            | Yuv420_8bit
+            | Yuv422
+            | Yuv444
+            | Yuyv
+            | Yvu410
+            | Yvu411
+            | Yvu420
+            | Yvu422
+            | Yvu444
+            | Yvyu
+    )
+}
+
+/// Parameters for converting a YCbCr dmabuf to RGB when it is imported.
+///
+/// Every `None` field leaves the importer's default in place (for EGL usually BT.601, limited
+/// range). The hints have no effect on RGB formats.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct YuvConversionHints {
+    /// Matrix coefficients
+    pub color_space: Option<YuvColorSpace>,
+    /// Quantization range
+    pub range: Option<YuvRange>,
+    /// Horizontal chroma siting
+    pub chroma_siting_horizontal: Option<ChromaSiting>,
+    /// Vertical chroma siting
+    pub chroma_siting_vertical: Option<ChromaSiting>,
 }
 
 #[derive(Debug)]
@@ -201,8 +296,25 @@ impl Dmabuf {
                 flags,
                 #[cfg(feature = "backend_drm")]
                 node: Mutex::new(None),
+                yuv_hints: std::sync::Mutex::new(YuvConversionHints::default()),
             },
         }
+    }
+
+    /// Sets how this buffer is converted from YCbCr to RGB on import.
+    ///
+    /// Renderers that already imported the buffer with different hints import it again.
+    /// Returns whether the hints changed.
+    pub fn set_yuv_conversion_hints(&self, hints: YuvConversionHints) -> bool {
+        let mut current = self.0.yuv_hints.lock().unwrap();
+        let changed = *current != hints;
+        *current = hints;
+        changed
+    }
+
+    /// How this buffer is converted from YCbCr to RGB on import
+    pub fn yuv_conversion_hints(&self) -> YuvConversionHints {
+        *self.0.yuv_hints.lock().unwrap()
     }
 
     /// The amount of planes this Dmabuf has

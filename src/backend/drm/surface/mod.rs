@@ -16,6 +16,7 @@ use super::{
     DrmDeviceFd, PlaneClaim, PlaneInfo, PlaneType, Planes, device::PlaneClaimStorage, error::Error,
     plane_type,
 };
+use crate::backend::allocator::dmabuf::YuvConversionHints;
 use crate::utils::DevPath;
 use crate::utils::{Buffer, Physical, Point, Rectangle, Transform};
 #[allow(unused_imports)]
@@ -159,6 +160,9 @@ pub struct PlaneConfig<'a> {
     pub fb: framebuffer::Handle,
     /// Optional fence
     pub fence: Option<BorrowedFd<'a>>,
+    /// YCbCr→RGB conversion for a YCbCr framebuffer (`None` for RGB framebuffers),
+    /// programmed through the plane's `COLOR_ENCODING` / `COLOR_RANGE` properties
+    pub yuv: Option<YuvConversionHints>,
 }
 
 /// VRR support state

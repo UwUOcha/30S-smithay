@@ -50,7 +50,7 @@ use crate::{
     backend::{
         allocator::{
             Buffer, Format, Fourcc,
-            dmabuf::{Dmabuf, WeakDmabuf},
+            dmabuf::{Dmabuf, WeakDmabuf, YuvConversionHints},
             format::{FormatSet, get_bpp, get_opaque, has_alpha},
         },
         egl::{
@@ -423,7 +423,8 @@ pub struct GlesRenderer {
 
     // caches
     buffers: Vec<GlesBuffer>,
-    dmabuf_cache: HashMap<WeakDmabuf, GlesTexture>,
+    /// Imported dmabufs, with the YCbCr conversion hints their EGL image was created with
+    dmabuf_cache: HashMap<WeakDmabuf, (GlesTexture, YuvConversionHints)>,
     vbos: [ffi::types::GLuint; 2],
     vertices: Vec<f32>,
     non_opaque_damage: Vec<Rectangle<i32, Physical>>,
@@ -1392,6 +1393,7 @@ impl ImportDma for GlesRenderer {
             return Err(GlesError::GLExtensionNotSupported(&["GL_OES_EGL_image"]));
         }
 
+        let hints = buffer.yuv_conversion_hints();
         self.existing_dmabuf_texture(buffer)?.map(Ok).unwrap_or_else(|| {
             let is_external = !self.egl.dmabuf_render_formats().contains(&buffer.format());
             let image = self
@@ -1425,7 +1427,7 @@ impl ImportDma for GlesRenderer {
                 egl_images: Some(vec![image]),
                 destruction_callback_sender: self.gles_cleanup().sender.clone(),
             }));
-            self.dmabuf_cache.insert(buffer.weak(), texture.clone());
+            self.dmabuf_cache.insert(buffer.weak(), (texture.clone(), hints));
             Ok(texture)
         })
     }
@@ -1445,9 +1447,14 @@ impl ImportDmaWl for GlesRenderer {}
 impl GlesRenderer {
     #[profiling::function]
     fn existing_dmabuf_texture(&self, buffer: &Dmabuf) -> Result<Option<GlesTexture>, GlesError> {
-        let Some(texture) = self.dmabuf_cache.get(&buffer.weak()) else {
+        let Some((texture, hints)) = self.dmabuf_cache.get(&buffer.weak()) else {
             return Ok(None);
         };
+
+        // The YCbCr conversion is baked into the EGL image, so new hints need a new image.
+        if *hints != buffer.yuv_conversion_hints() {
+            return Ok(None);
+        }
 
         trace!("Re-using texture {:?} for {:?}", texture.0.texture, buffer);
         if let Some(egl_images) = texture.0.egl_images.as_ref() {

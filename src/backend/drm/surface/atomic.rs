@@ -20,6 +20,7 @@ use crate::backend::drm::error::AccessError;
 use crate::utils::{Coordinate, Rectangle, Transform};
 use crate::{
     backend::{
+        allocator::dmabuf::{YuvColorSpace, YuvConversionHints, YuvRange},
         allocator::format::{get_bpp, get_depth},
         drm::{
             DrmDeviceFd,
@@ -385,6 +386,7 @@ impl AtomicDrmSurface {
                     damage_clips: None,
                     fb: test_buffer.fb,
                     fence: None,
+                    yuv: None,
                 }),
             };
 
@@ -446,6 +448,7 @@ impl AtomicDrmSurface {
                 damage_clips: None,
                 fb: test_buffer.fb,
                 fence: None,
+                yuv: None,
             }),
         };
 
@@ -508,6 +511,7 @@ impl AtomicDrmSurface {
                 damage_clips: None,
                 fb: test_buffer.fb,
                 fence: None,
+                yuv: None,
             }),
         };
         let req = AtomicRequest::build_request(
@@ -564,6 +568,7 @@ impl AtomicDrmSurface {
                 damage_clips: None,
                 fb: test_buffer.fb,
                 fence: None,
+                yuv: None,
             }),
         };
         let req = AtomicRequest::build_request(
@@ -688,6 +693,7 @@ impl AtomicDrmSurface {
                 damage_clips: None,
                 fb: test_buffer.fb,
                 fence: None,
+                yuv: None,
             }),
         };
 
@@ -783,6 +789,7 @@ impl AtomicDrmSurface {
                 damage_clips: None,
                 fb: test_buffer.fb,
                 fence: None,
+                yuv: None,
             }),
         };
 
@@ -1336,6 +1343,38 @@ impl From<Transform> for DrmRotation {
     }
 }
 
+/// Raw `COLOR_ENCODING` and `COLOR_RANGE` values realizing `hints` on `plane`.
+///
+/// Both are always programmed for a YCbCr framebuffer: they persist on the plane, so leaving one
+/// out would inherit whatever the previous buffer used. Unset hints mean BT.601 limited range,
+/// the same default EGL import uses. A plane lacking the property or the value cannot show the
+/// buffer correctly, so the error rejects the plane and the buffer gets composited instead.
+fn plane_yuv_values(
+    mapping: &PropMapping,
+    plane: plane::Handle,
+    hints: YuvConversionHints,
+) -> Result<(u64, u64), Error> {
+    let enums = mapping.plane_yuv.get(&plane);
+    let encoding = match hints.color_space.unwrap_or(YuvColorSpace::Bt601) {
+        YuvColorSpace::Bt601 => enums.and_then(|e| e.bt601),
+        YuvColorSpace::Bt709 => enums.and_then(|e| e.bt709),
+        YuvColorSpace::Bt2020 => enums.and_then(|e| e.bt2020),
+    };
+    let range = match hints.range.unwrap_or(YuvRange::Limited) {
+        YuvRange::Limited => enums.and_then(|e| e.limited),
+        YuvRange::Full => enums.and_then(|e| e.full),
+    };
+    let encoding = encoding.ok_or(Error::UnknownProperty {
+        handle: plane.into(),
+        name: "COLOR_ENCODING",
+    })?;
+    let range = range.ok_or(Error::UnknownProperty {
+        handle: plane.into(),
+        name: "COLOR_RANGE",
+    })?;
+    Ok((encoding, range))
+}
+
 #[cfg(debug_assertions)]
 struct AtomicRequest<'a> {
     mapping: &'a PropMapping,
@@ -1524,6 +1563,11 @@ impl<'a> AtomicRequest<'a> {
                     handle: handle.into(),
                     name: "alpha",
                 });
+            }
+            if let Some(hints) = config.yuv {
+                let (encoding, range) = plane_yuv_values(self.mapping, handle, hints)?;
+                plane_props.insert("COLOR_ENCODING", property::Value::Unknown(encoding));
+                plane_props.insert("COLOR_RANGE", property::Value::Unknown(range));
             }
             if self.mapping.plane_prop_handle(handle, "FB_DAMAGE_CLIPS").is_ok() {
                 if let Some(damage) = config.damage_clips.as_ref() {
@@ -1803,6 +1847,19 @@ impl<'a> AtomicRequest<'a> {
                     handle: handle.into(),
                     name: "rotation",
                 });
+            }
+            if let Some(hints) = config.yuv {
+                let (encoding, range) = plane_yuv_values(self.mapping, handle, hints)?;
+                self.request.add_property(
+                    handle,
+                    self.mapping.plane_prop_handle(handle, "COLOR_ENCODING")?,
+                    property::Value::Unknown(encoding),
+                );
+                self.request.add_property(
+                    handle,
+                    self.mapping.plane_prop_handle(handle, "COLOR_RANGE")?,
+                    property::Value::Unknown(range),
+                );
             }
             if let Ok(prop) = self.mapping.plane_prop_handle(handle, "alpha") {
                 self.request.add_property(

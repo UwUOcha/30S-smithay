@@ -154,7 +154,7 @@ use crate::{
         SwapBuffersError,
         allocator::{
             Allocator, Buffer, Slot, Swapchain,
-            dmabuf::{AsDmabuf, Dmabuf},
+            dmabuf::{AsDmabuf, Dmabuf, YuvConversionHints, is_yuv_format},
             format::{get_opaque, has_alpha},
             gbm::{GbmAllocator, GbmBuffer, GbmBufferFlags, GbmDevice},
         },
@@ -234,6 +234,16 @@ impl<B: Buffer> Clone for ScanoutBuffer<B> {
 }
 
 impl<B: Buffer> ScanoutBuffer<B> {
+    /// YCbCr conversion hints of a client dmabuf; swapchain and cursor buffers are RGB.
+    fn yuv_conversion_hints(&self) -> YuvConversionHints {
+        match self {
+            Self::Wayland(buffer) => crate::wayland::dmabuf::get_dmabuf(buffer)
+                .map(|dmabuf| dmabuf.yuv_conversion_hints())
+                .unwrap_or_default(),
+            Self::Swapchain(_) | Self::Cursor(_) => YuvConversionHints::default(),
+        }
+    }
+
     fn acquire_point(
         &self,
         signaled_fence: Option<&Arc<OwnedFd>>,
@@ -876,6 +886,8 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
                     transform: config.properties.transform,
                     damage_clips: config.damage_clips.as_ref().map(|d| d.blob()),
                     fb: *config.buffer.as_ref(),
+                    yuv: is_yuv_format(config.properties.format.code)
+                        .then(|| config.buffer.buffer.yuv_conversion_hints()),
                     // For async page flips, omit already-signaled IN_FENCE_FD (e.g.
                     // direct-scanout explicit sync whose acquire point already signaled)
                     // because DRM/nvidia-drm can reject PAGE_FLIP_ASYNC when IN_FENCE_FD >= 0.
@@ -4186,9 +4198,23 @@ where
             other_geometry.overlaps(element_config.geometry)
         });
 
+        // Underlays show through holes punched into the primary plane, and everything drawn
+        // above them blends through the primary plane's alpha. A 2-bit alpha channel (10-bit
+        // formats) would turn anti-aliased edges, shadows and translucent UI over an underlay
+        // into four visible steps, so such a primary plane is treated as having no alpha.
         let primary_plane_has_alpha = frame_state
             .plane_buffer(self.surface.plane())
-            .map(|state| has_alpha(state.format().code))
+            .map(|state| {
+                let code = state.format().code;
+                has_alpha(code)
+                    && !matches!(
+                        code,
+                        crate::backend::allocator::Fourcc::Argb2101010
+                            | crate::backend::allocator::Fourcc::Abgr2101010
+                            | crate::backend::allocator::Fourcc::Rgba1010102
+                            | crate::backend::allocator::Fourcc::Bgra1010102
+                    )
+            })
             .unwrap_or(false);
 
         let previous_frame_state = self

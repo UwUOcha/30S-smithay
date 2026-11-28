@@ -24,7 +24,10 @@ use crate::backend::egl::EGLDevice;
 use crate::backend::egl::{BufferAccessError, EGLBuffer, Format};
 use crate::{
     backend::{
-        allocator::{Buffer as _, Format as DrmFormat, Fourcc, Modifier, dmabuf::Dmabuf},
+        allocator::{
+            Buffer as _, Format as DrmFormat, Fourcc, Modifier,
+            dmabuf::{ChromaSiting, Dmabuf, YuvColorSpace, YuvRange},
+        },
         egl::{
             EGLError, Error,
             context::{GlAttributes, PixelFormatRequirements},
@@ -744,6 +747,19 @@ impl EGLDisplay {
     #[instrument(level = "trace", skip(self), parent = &self.span, err)]
     #[profiling::function]
     pub fn create_image_from_dmabuf(&self, dmabuf: &Dmabuf) -> Result<EGLImage, Error> {
+        let hinted = dmabuf.yuv_conversion_hints() != Default::default();
+        match self.create_image_from_dmabuf_inner(dmabuf, hinted) {
+            // The YCbCr hints are part of EGL_EXT_image_dma_buf_import, but an image with the
+            // driver's default conversion is still better than no image at all.
+            Err(Error::EGLImageCreationFailed) if hinted => {
+                warn!("EGL rejected the YCbCr conversion hints of {dmabuf:?}, importing without them");
+                self.create_image_from_dmabuf_inner(dmabuf, false)
+            }
+            res => res,
+        }
+    }
+
+    fn create_image_from_dmabuf_inner(&self, dmabuf: &Dmabuf, with_hints: bool) -> Result<EGLImage, Error> {
         if !self.extensions.has_image_base && !self.extensions.has_import_dmabuf {
             return Err(Error::EglExtensionNotSupported(&[
                 "EGL_KHR_image_base",
@@ -822,6 +838,45 @@ impl EGLDisplay {
                     (Into::<u64>::into(format.modifier) >> 32) as i32,
                 ])
             }
+        }
+
+        // YCbCr conversion hints from EGL_EXT_image_dma_buf_import. They are ignored for RGB
+        // formats, so they are only passed when the compositor set them.
+        let hints = if with_hints {
+            dmabuf.yuv_conversion_hints()
+        } else {
+            Default::default()
+        };
+        if let Some(color_space) = hints.color_space {
+            let value = match color_space {
+                YuvColorSpace::Bt601 => ffi::egl::ITU_REC601_EXT,
+                YuvColorSpace::Bt709 => ffi::egl::ITU_REC709_EXT,
+                YuvColorSpace::Bt2020 => ffi::egl::ITU_REC2020_EXT,
+            };
+            out.extend([ffi::egl::YUV_COLOR_SPACE_HINT_EXT as i32, value as i32]);
+        }
+        if let Some(range) = hints.range {
+            let value = match range {
+                YuvRange::Full => ffi::egl::YUV_FULL_RANGE_EXT,
+                YuvRange::Limited => ffi::egl::YUV_NARROW_RANGE_EXT,
+            };
+            out.extend([ffi::egl::SAMPLE_RANGE_HINT_EXT as i32, value as i32]);
+        }
+        let siting = |siting: ChromaSiting| match siting {
+            ChromaSiting::Cosited => ffi::egl::YUV_CHROMA_SITING_0_EXT,
+            ChromaSiting::Midpoint => ffi::egl::YUV_CHROMA_SITING_0_5_EXT,
+        };
+        if let Some(h) = hints.chroma_siting_horizontal {
+            out.extend([
+                ffi::egl::YUV_CHROMA_HORIZONTAL_SITING_HINT_EXT as i32,
+                siting(h) as i32,
+            ]);
+        }
+        if let Some(v) = hints.chroma_siting_vertical {
+            out.extend([
+                ffi::egl::YUV_CHROMA_VERTICAL_SITING_HINT_EXT as i32,
+                siting(v) as i32,
+            ]);
         }
 
         out.push(ffi::egl::NONE as i32);
