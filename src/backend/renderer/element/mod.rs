@@ -40,6 +40,7 @@ use super::{
 };
 
 pub mod memory;
+pub mod scanout_color;
 pub mod solid;
 #[cfg(feature = "wayland_frontend")]
 pub mod surface;
@@ -583,6 +584,14 @@ pub trait Element {
         0
     }
 
+    /// Color transform a KMS plane has to apply to this element's buffer when the element is
+    /// scanned out directly; `None` when the buffer can be shown as it is.
+    ///
+    /// The DRM compositor composites the element when no plane can apply the transform.
+    fn scanout_color_transform(&self) -> Option<scanout_color::PlaneColorTransform> {
+        None
+    }
+
     /// Hint for DRM backend on how the element should be presented
     fn presentation_mode(&self) -> PresentationMode {
         PresentationMode::VSync
@@ -694,6 +703,10 @@ where
 
     fn framebuffer_effect_margin(&self, scale: Scale<f64>) -> i32 {
         (*self).framebuffer_effect_margin(scale)
+    }
+
+    fn scanout_color_transform(&self) -> Option<scanout_color::PlaneColorTransform> {
+        (*self).scanout_color_transform()
     }
 
     fn presentation_mode(&self) -> PresentationMode {
@@ -819,6 +832,10 @@ impl<E: Element> Element for NamespacedElement<E> {
 
     fn framebuffer_effect_margin(&self, scale: Scale<f64>) -> i32 {
         self.inner.framebuffer_effect_margin(scale)
+    }
+
+    fn scanout_color_transform(&self) -> Option<scanout_color::PlaneColorTransform> {
+        self.inner.scanout_color_transform()
     }
 
     fn presentation_mode(&self) -> PresentationMode {
@@ -1157,6 +1174,19 @@ macro_rules! render_elements_internal {
                         #[$meta]
                     )*
                     Self::$body(x) => $crate::render_elements_internal!(@call framebuffer_effect_margin; x, scale)
+                ),*,
+                Self::_GenericCatcher(_) => unreachable!(),
+            }
+        }
+
+        fn scanout_color_transform(&self) -> Option<$crate::backend::renderer::element::scanout_color::PlaneColorTransform> {
+            match self {
+                $(
+                    #[allow(unused_doc_comments)]
+                    $(
+                        #[$meta]
+                    )*
+                    Self::$body(x) => $crate::render_elements_internal!(@call scanout_color_transform; x)
                 ),*,
                 Self::_GenericCatcher(_) => unreachable!(),
             }
@@ -1866,6 +1896,10 @@ where
 
     fn framebuffer_effect_margin(&self, scale: Scale<f64>) -> i32 {
         self.0.framebuffer_effect_margin(scale)
+    }
+
+    fn scanout_color_transform(&self) -> Option<scanout_color::PlaneColorTransform> {
+        self.0.scanout_color_transform()
     }
 
     fn presentation_mode(&self) -> PresentationMode {

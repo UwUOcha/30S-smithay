@@ -158,7 +158,11 @@ use crate::{
             format::{get_opaque, has_alpha},
             gbm::{GbmAllocator, GbmBuffer, GbmBufferFlags, GbmDevice},
         },
-        drm::{DrmError, PlaneDamageClips, plane_has_property},
+        drm::{
+            CrtcColor, CrtcColorCaps, DrmError, PlaneDamageClips,
+            colorop::{PlaneColor, PlaneColorTransform},
+            plane_has_property,
+        },
         renderer::{
             Bind, Color32F, DebugFlags, PresentationMode, Renderer, RendererSuper, Texture,
             buffer_y_inverted,
@@ -481,6 +485,8 @@ struct PlaneProperties {
     pub transform: Transform,
     pub alpha: f32,
     pub format: DrmFormat,
+    /// Color transform the plane has to apply
+    pub color: Option<PlaneColorTransform>,
 }
 
 impl PlaneProperties {
@@ -491,6 +497,7 @@ impl PlaneProperties {
             && self.transform == other.transform
             && self.alpha == other.alpha
             && self.format == other.format
+            && self.color == other.color
     }
 }
 
@@ -509,6 +516,8 @@ struct PlaneConfig<B: Buffer, F: Framebuffer> {
     pub damage_clips: Option<PlaneDamageClips>,
     pub plane_claim: PlaneClaim,
     pub sync: Option<(SyncPoint, Option<Arc<OwnedFd>>)>,
+    /// Color pipeline programming realizing `properties.color` (and YCbCr conversion) on the plane
+    pub color: Option<Arc<PlaneColor>>,
 }
 
 impl<B: Buffer, F: Framebuffer> PlaneConfig<B, F> {
@@ -527,6 +536,7 @@ impl<B: Buffer, F: Framebuffer> Clone for PlaneConfig<B, F> {
             damage_clips: self.damage_clips.clone(),
             plane_claim: self.plane_claim.clone(),
             sync: self.sync.clone(),
+            color: self.color.clone(),
         }
     }
 }
@@ -888,6 +898,7 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
                     fb: *config.buffer.as_ref(),
                     yuv: is_yuv_format(config.properties.format.code)
                         .then(|| config.buffer.buffer.yuv_conversion_hints()),
+                    color: config.color.clone(),
                     // For async page flips, omit already-signaled IN_FENCE_FD (e.g.
                     // direct-scanout explicit sync whose acquire point already signaled)
                     // because DRM/nvidia-drm can reject PAGE_FLIP_ASYNC when IN_FENCE_FD >= 0.
@@ -1658,6 +1669,7 @@ where
                     transform: Transform::Normal,
                     alpha: 1.0,
                     format: buffer.format(),
+                    color: None,
                 },
                 buffer: DrmScanoutBuffer {
                     buffer: ScanoutBuffer::Swapchain(Arc::new(buffer)),
@@ -1666,6 +1678,7 @@ where
                 damage_clips: None,
                 plane_claim,
                 sync: None,
+                color: None,
             }),
         };
 
@@ -1981,6 +1994,7 @@ where
                     transform: Transform::Normal,
                     alpha: 1.0,
                     format: primary_plane_buffer.format(),
+                    color: None,
                 },
                 buffer: DrmScanoutBuffer {
                     buffer: ScanoutBuffer::Swapchain(Arc::new(primary_plane_buffer)),
@@ -1989,6 +2003,7 @@ where
                 damage_clips: None,
                 plane_claim,
                 sync: None,
+                color: None,
             }),
         };
 
@@ -3142,6 +3157,35 @@ where
         Ok(needs_modeset)
     }
 
+    /// Sets connector HDR properties together with the CRTC's post-blending color stage, all
+    /// committed atomically on the next frame (see [`DrmSurface::set_output_color_properties`]).
+    pub fn set_output_color_properties(
+        &mut self,
+        conn: connector::Handle,
+        colorspace: Option<u64>,
+        hdr_metadata_blob: Option<u64>,
+        crtc_color: CrtcColor,
+    ) -> FrameResult<bool, A, F> {
+        let needs_modeset = self
+            .surface
+            .set_output_color_properties(conn, colorspace, hdr_metadata_blob, crtc_color)
+            .map_err(FrameError::DrmError)?;
+        // The first frame after a switch has to render in the new space.
+        self.reset_pending = true;
+        self.swapchain.reset_buffers();
+        Ok(needs_modeset)
+    }
+
+    /// Post-blending color capabilities of the CRTC
+    pub fn crtc_color_caps(&self) -> CrtcColorCaps {
+        self.surface.crtc_color_caps()
+    }
+
+    /// Whether the primary plane offers color pipelines
+    pub fn primary_plane_has_color_pipeline(&self) -> bool {
+        self.surface.plane_has_color_pipeline(self.surface.plane())
+    }
+
     /// Returns `true` if connector HDR properties are pending submission on the next flip.
     pub fn has_pending_hdr_change(&self) -> bool {
         self.surface.has_pending_hdr_change()
@@ -3246,6 +3290,19 @@ where
             return Err(None);
         };
         if element.is_framebuffer_effect() {
+            return Err(None);
+        }
+        // Planes blend after their color pipeline, which only matches composition for
+        // translucent pixels when the transform is linear.
+        if !element_is_opaque
+            && element
+                .scanout_color_transform()
+                .is_some_and(|t| t.is_nonlinear())
+        {
+            trace!(
+                "skipping direct scan-out for translucent element {:?} needing non-linear plane color",
+                element.id()
+            );
             return Err(None);
         }
 
@@ -3805,6 +3862,7 @@ where
                 alpha: 1.0,
                 transform: Transform::Normal,
                 format: framebuffer.format(),
+                color: None,
             },
             buffer: DrmScanoutBuffer {
                 buffer: ScanoutBuffer::Cursor(Arc::new(cursor_buffer)),
@@ -3813,6 +3871,7 @@ where
             damage_clips: None,
             plane_claim,
             sync: None,
+            color: None,
         };
         let is_compatible = previous_state
             .plane_state(plane_info.handle)
@@ -3999,6 +4058,7 @@ where
             alpha,
             transform,
             format: fb.format(),
+            color: element.scanout_color_transform().filter(|t| !t.is_identity()),
         };
         let buffer: DrmScanoutBuffer<
             <A as Allocator>::Buffer,
@@ -4470,6 +4530,23 @@ where
             None
         };
 
+        let yuv = is_yuv_format(element_config.properties.format.code)
+            .then(|| element_config.buffer.buffer.yuv_conversion_hints());
+        let color = match self.surface.resolve_plane_color(
+            plane.handle,
+            element_config.properties.color.as_ref(),
+            yuv,
+        ) {
+            Ok(color) => color,
+            Err(err) => {
+                trace!(
+                    "skipping direct scan-out on {:?} for element {:?}, color: {}",
+                    plane.handle, element_id, err
+                );
+                return Err(None);
+            }
+        };
+
         let config = PlaneConfig {
             properties: element_config.properties,
             buffer: element_config.buffer.clone(),
@@ -4479,7 +4556,28 @@ where
                 .buffer
                 .buffer
                 .acquire_point(self.signaled_fence.as_ref()),
+            color,
         };
+
+        if presentation_mode == PresentationMode::Async {
+            // Async flips may not touch colorops, so the plane has to keep its color programming.
+            let previous_color = previous_state
+                .plane_state(plane.handle)
+                .and_then(|state| state.config.as_ref())
+                .and_then(|config| config.color.as_ref());
+            let unchanged = match (previous_color, config.color.as_ref()) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+            if !unchanged {
+                trace!(
+                    "skipping async scan-out on {:?} for element {:?}, plane color changes",
+                    plane.handle, element_id
+                );
+                return Err(Some(RenderingReason::AsyncScanoutFailed));
+            }
+        }
 
         let is_compatible = previous_state
             .plane_state(plane.handle)

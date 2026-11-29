@@ -243,6 +243,7 @@ pub struct WaylandSurfaceRenderElement<R: Renderer> {
     texture: WaylandSurfaceTexture<R>,
     allow_direct_scanout: bool,
     color_data: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    scanout_color: Option<super::scanout_color::PlaneColorTransform>,
 }
 
 impl<R: Renderer> fmt::Debug for WaylandSurfaceRenderElement<R> {
@@ -324,6 +325,7 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
             texture,
             allow_direct_scanout: true,
             color_data: None,
+            scanout_color: None,
         })
     }
 
@@ -362,6 +364,14 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
     /// Attaches opaque per-surface color metadata forwarded to the renderer during `draw`.
     pub fn set_color_data(&mut self, data: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>) {
         self.color_data = data;
+    }
+
+    /// Sets the color transform a KMS plane has to apply when scanning this surface out.
+    pub fn set_scanout_color_transform(
+        &mut self,
+        transform: Option<super::scanout_color::PlaneColorTransform>,
+    ) {
+        self.scanout_color = transform;
     }
 
     /// Returns attached per-surface color metadata, if any.
@@ -453,6 +463,10 @@ impl<R: Renderer + ImportAll> Element for WaylandSurfaceRenderElement<R> {
 
     fn kind(&self) -> Kind {
         self.kind
+    }
+
+    fn scanout_color_transform(&self) -> Option<super::scanout_color::PlaneColorTransform> {
+        self.scanout_color
     }
 
     fn presentation_mode(&self) -> PresentationMode {

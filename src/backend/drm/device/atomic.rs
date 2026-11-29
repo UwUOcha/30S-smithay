@@ -11,6 +11,7 @@ use drm::control::{
 };
 
 use super::DrmDeviceFd;
+use crate::backend::drm::colorop::{ColorPipeline, discover_plane_pipelines};
 use crate::backend::drm::error::AccessError;
 use crate::{backend::drm::error::Error, utils::DevPath};
 
@@ -30,6 +31,23 @@ pub struct PropMapping {
     pub planes: HashMap<plane::Handle, HashMap<String, property::Handle>>,
     /// Raw values of the planes' `COLOR_ENCODING` / `COLOR_RANGE` enums, for planes having them
     pub plane_yuv: HashMap<plane::Handle, PlaneYuvEnums>,
+    /// Color pipelines of planes exposing `COLOR_PIPELINE` (needs the plane color pipeline cap)
+    pub plane_pipelines: HashMap<plane::Handle, Arc<[ColorPipeline]>>,
+    /// Post-blending color properties of the CRTCs
+    pub crtc_color: HashMap<crtc::Handle, CrtcColorEnums>,
+}
+
+/// Raw values of a CRTC's post-blending color properties
+#[derive(Clone, Debug, Default)]
+pub struct CrtcColorEnums {
+    /// NVIDIA `NV_CRTC_REGAMMA_TF` = "Default"
+    pub regamma_default: Option<u64>,
+    /// NVIDIA `NV_CRTC_REGAMMA_TF` = "PQ (Perceptual Quantizer)"
+    pub regamma_pq: Option<u64>,
+    /// NVIDIA `NV_CRTC_REGAMMA_DIVISOR` exists
+    pub regamma_divisor: bool,
+    /// The CRTC has a `CTM` property
+    pub ctm: bool,
 }
 
 /// Raw enum values a plane accepts for its YCbCr `COLOR_ENCODING` and `COLOR_RANGE` properties
@@ -153,6 +171,29 @@ impl AtomicDrmDevice {
         map_props(&dev.fd, &planes, &mut mapping.planes)?;
         let plane_yuv = map_plane_yuv_enums(&dev.fd, &mapping.planes);
         mapping.plane_yuv = plane_yuv;
+        mapping.plane_pipelines = mapping
+            .planes
+            .iter()
+            .filter_map(|(plane, props)| {
+                let prop = props.get("COLOR_PIPELINE")?;
+                let pipelines = discover_plane_pipelines(&dev.fd, *plane, *prop);
+                for pipeline in &pipelines {
+                    debug!(
+                        ?plane,
+                        "color pipeline {:?} ({}): {:?}",
+                        pipeline.name,
+                        pipeline.id,
+                        pipeline
+                            .ops
+                            .iter()
+                            .map(|op| (op.kind, op.can_bypass()))
+                            .collect::<Vec<_>>()
+                    );
+                }
+                Some((*plane, Arc::from(pipelines)))
+            })
+            .collect();
+        mapping.crtc_color = map_crtc_color_enums(&dev.fd, &mapping.crtcs);
 
         dev.old_state = old_state;
         trace!("Mapping: {:#?}", mapping);
@@ -322,6 +363,38 @@ where
                 source,
             })
         })
+}
+
+fn enum_value<D: ControlDevice>(fd: &D, prop: Option<&property::Handle>, name: &str) -> Option<u64> {
+    let info = fd.get_property(*prop?).ok()?;
+    let property::ValueType::Enum(values) = info.value_type() else {
+        return None;
+    };
+    let (_, values) = values.values();
+    values
+        .iter()
+        .find(|value| value.name().to_bytes() == name.as_bytes())
+        .map(|value| value.value())
+}
+
+/// Looks up the CRTCs' post-blending color properties.
+fn map_crtc_color_enums<D: ControlDevice>(
+    fd: &D,
+    crtcs: &HashMap<crtc::Handle, HashMap<String, property::Handle>>,
+) -> HashMap<crtc::Handle, CrtcColorEnums> {
+    crtcs
+        .iter()
+        .map(|(crtc, props)| {
+            let regamma = props.get("NV_CRTC_REGAMMA_TF");
+            let enums = CrtcColorEnums {
+                regamma_default: enum_value(fd, regamma, "Default"),
+                regamma_pq: enum_value(fd, regamma, "PQ (Perceptual Quantizer)"),
+                regamma_divisor: props.contains_key("NV_CRTC_REGAMMA_DIVISOR"),
+                ctm: props.contains_key("CTM"),
+            };
+            (*crtc, enums)
+        })
+        .collect()
 }
 
 /// Looks up the raw values of the YCbCr `COLOR_ENCODING` / `COLOR_RANGE` plane enums.

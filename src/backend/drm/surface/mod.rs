@@ -17,6 +17,7 @@ use super::{
     plane_type,
 };
 use crate::backend::allocator::dmabuf::YuvConversionHints;
+use crate::backend::drm::colorop::{PlaneColor, PlaneColorTransform};
 use crate::utils::DevPath;
 use crate::utils::{Buffer, Physical, Point, Rectangle, Transform};
 #[allow(unused_imports)]
@@ -162,7 +163,35 @@ pub struct PlaneConfig<'a> {
     pub fence: Option<BorrowedFd<'a>>,
     /// YCbCr→RGB conversion for a YCbCr framebuffer (`None` for RGB framebuffers),
     /// programmed through the plane's `COLOR_ENCODING` / `COLOR_RANGE` properties
+    ///
+    /// Planes with a color pipeline convert YCbCr through [`PlaneConfig::color`] instead, which
+    /// must then be set (see [`DrmSurface::resolve_plane_color`]).
     pub yuv: Option<YuvConversionHints>,
+    /// Color pipeline programming of the plane (`None` selects no pipeline)
+    pub color: Option<Arc<PlaneColor>>,
+}
+
+/// Post-blending color stage of a CRTC
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CrtcColor {
+    /// Encode the blended linear light to SMPTE ST 2084 PQ, with a blended value of `divisor`
+    /// becoming 10 000 cd/m² (NVIDIA `NV_CRTC_REGAMMA_TF` / `NV_CRTC_REGAMMA_DIVISOR`).
+    ///
+    /// `None` leaves the output unencoded, as without color management.
+    pub pq_divisor: Option<f64>,
+    /// Row-major 3x3 matrix applied to blended pixels of planes without a color pipeline (`CTM`)
+    ///
+    /// `None` is the identity.
+    pub ctm: Option<[f64; 9]>,
+}
+
+/// Post-blending color capabilities of a CRTC
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CrtcColorCaps {
+    /// The CRTC can encode blended linear light to PQ ([`CrtcColor::pq_divisor`])
+    pub pq_encode: bool,
+    /// The CRTC has a `CTM` ([`CrtcColor::ctm`])
+    pub ctm: bool,
 }
 
 /// VRR support state
@@ -373,6 +402,67 @@ impl DrmSurface {
                 handle: conn.into(),
                 name: "HDR_OUTPUT_METADATA",
             }),
+        }
+    }
+
+    /// Sets connector HDR properties (like [`DrmSurface::set_hdr_properties`]) together with the
+    /// CRTC's post-blending color stage, all applied atomically on the next frame submission.
+    pub fn set_output_color_properties(
+        &self,
+        conn: connector::Handle,
+        colorspace: Option<u64>,
+        hdr_metadata_blob: Option<u64>,
+        crtc_color: CrtcColor,
+    ) -> Result<bool, Error> {
+        match &*self.internal {
+            DrmSurfaceInternal::Atomic(surf) => {
+                surf.set_output_color_properties(conn, colorspace, hdr_metadata_blob, Some(crtc_color))
+            }
+            DrmSurfaceInternal::Legacy(_) => Err(Error::UnknownProperty {
+                handle: self.crtc.into(),
+                name: "NV_CRTC_REGAMMA_TF",
+            }),
+        }
+    }
+
+    /// Post-blending color capabilities of the CRTC
+    pub fn crtc_color_caps(&self) -> CrtcColorCaps {
+        match &*self.internal {
+            DrmSurfaceInternal::Atomic(surf) => surf.crtc_color_caps(),
+            DrmSurfaceInternal::Legacy(_) => CrtcColorCaps::default(),
+        }
+    }
+
+    /// Whether `plane` offers color pipelines (needs
+    /// [`DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE`](crate::backend::drm::colorop::DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE)
+    /// to be set before the device was opened)
+    pub fn plane_has_color_pipeline(&self, plane: plane::Handle) -> bool {
+        match &*self.internal {
+            DrmSurfaceInternal::Atomic(surf) => surf.plane_has_color_pipeline(plane),
+            DrmSurfaceInternal::Legacy(_) => false,
+        }
+    }
+
+    /// Resolves the color programming `plane` needs to show a framebuffer with `transform`.
+    ///
+    /// `yuv` is set for YCbCr framebuffers. Returns `Ok(None)` when the plane shows the
+    /// framebuffer without a pipeline, and an error when no pipeline of the plane can express the
+    /// transform.
+    pub fn resolve_plane_color(
+        &self,
+        plane: plane::Handle,
+        transform: Option<&PlaneColorTransform>,
+        yuv: Option<YuvConversionHints>,
+    ) -> Result<Option<Arc<PlaneColor>>, Error> {
+        match &*self.internal {
+            DrmSurfaceInternal::Atomic(surf) => surf.resolve_plane_color(plane, transform, yuv),
+            DrmSurfaceInternal::Legacy(_) => {
+                if transform.is_some_and(|t| !t.is_identity()) {
+                    Err(Error::UnsupportedPlaneConfiguration(plane))
+                } else {
+                    Ok(None)
+                }
+            }
         }
     }
 

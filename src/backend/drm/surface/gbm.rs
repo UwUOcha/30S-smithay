@@ -228,6 +228,7 @@ where
                 fb: *handle.as_ref(),
                 fence: None,
                 yuv: None,
+                color: None,
             }),
         };
 
@@ -398,6 +399,7 @@ where
                 fb: *handle.as_ref(),
                 fence: fence.as_ref().map(|fence| fence.as_fd()),
                 yuv: None,
+                color: None,
             }),
         };
 

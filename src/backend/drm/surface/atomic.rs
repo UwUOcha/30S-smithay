@@ -35,7 +35,11 @@ use crate::{
 
 use tracing::{debug, info, info_span, instrument, trace, warn};
 
-use super::{PlaneConfig, PlaneState, VrrSupport};
+use super::{CrtcColor, CrtcColorCaps, PlaneConfig, PlaneState, VrrSupport};
+use crate::backend::drm::colorop::{
+    COLOR_PIPELINE_BYPASS, ColorBlob, PlaneColor, PlaneColorTransform, SharedPlaneColorCache,
+    to_s31_32, yuv_to_rgb_matrix,
+};
 
 /// Connector-level HDR properties applied atomically with page flips or commits.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -46,6 +50,58 @@ pub struct DrmConnectorHdrProps {
     pub hdr_metadata_blob: Option<u64>,
 }
 
+/// Raw post-blending color properties of a CRTC (`None` leaves a property untouched)
+#[derive(Debug, Clone, Default)]
+pub struct CrtcColorState {
+    regamma_tf: Option<u64>,
+    regamma_divisor: Option<u64>,
+    ctm: Option<u64>,
+    /// Keeps the CTM blob we created alive while it is in use
+    ctm_blob: Option<Arc<ColorBlob>>,
+}
+
+impl PartialEq for CrtcColorState {
+    fn eq(&self, other: &Self) -> bool {
+        self.regamma_tf == other.regamma_tf
+            && self.regamma_divisor == other.regamma_divisor
+            && self.ctm == other.ctm
+    }
+}
+
+impl CrtcColorState {
+    /// The driver defaults: no output encoding, identity CTM.
+    fn defaults(mapping: &PropMapping, crtc: crtc::Handle) -> Self {
+        let enums = mapping.crtc_color.get(&crtc);
+        CrtcColorState {
+            regamma_tf: enums.and_then(|e| e.regamma_default),
+            regamma_divisor: enums.filter(|e| e.regamma_divisor).map(|_| 1u64 << 32),
+            ctm: enums.filter(|e| e.ctm).map(|_| 0),
+            ctm_blob: None,
+        }
+    }
+
+    fn read<A: ControlDevice>(fd: &A, crtc: crtc::Handle, mapping: &PropMapping) -> Self {
+        let mut state = CrtcColorState::default();
+        let Some(props) = mapping.crtcs.get(&crtc) else {
+            return state;
+        };
+        let Ok(values) = fd.get_properties(crtc) else {
+            return state;
+        };
+        let (ids, vals) = values.as_props_and_values();
+        for (&id, &val) in ids.iter().zip(vals.iter()) {
+            if props.get("NV_CRTC_REGAMMA_TF") == Some(&id) {
+                state.regamma_tf = Some(val);
+            } else if props.get("NV_CRTC_REGAMMA_DIVISOR") == Some(&id) {
+                state.regamma_divisor = Some(val);
+            } else if props.get("CTM") == Some(&id) {
+                state.ctm = Some(val);
+            }
+        }
+        state
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct State {
     pub active: bool,
@@ -54,6 +110,7 @@ pub struct State {
     pub vrr: bool,
     pub connectors: HashSet<connector::Handle>,
     pub hdr_props: HashMap<connector::Handle, DrmConnectorHdrProps>,
+    pub crtc_color: CrtcColorState,
 }
 
 impl PartialEq for State {
@@ -64,6 +121,7 @@ impl PartialEq for State {
             && self.vrr == other.vrr
             && self.connectors == other.connectors
             && self.hdr_props == other.hdr_props
+            && self.crtc_color == other.crtc_color
     }
 }
 
@@ -176,6 +234,7 @@ impl State {
             vrr: vrr.unwrap_or(false),
             connectors: current_connectors,
             hdr_props: current_hdr_props,
+            crtc_color: CrtcColorState::read(fd, crtc, prop_mapping),
         })
     }
 
@@ -184,6 +243,7 @@ impl State {
         self.blob = property::Value::Unknown(0);
         self.connectors.clear();
         self.hdr_props.clear();
+        self.crtc_color = CrtcColorState::default();
         self.active = false;
         self.vrr = false;
     }
@@ -200,6 +260,9 @@ pub struct AtomicDrmSurface {
     state: RwLock<State>,
     pending: RwLock<State>,
     hdr_dirty: AtomicBool,
+    plane_colors: SharedPlaneColorCache,
+    /// Color pipeline programming of each plane as last committed
+    committed_plane_colors: Mutex<HashMap<plane::Handle, Option<Arc<PlaneColor>>>>,
     pub(super) span: tracing::Span,
     supports_async_page_flips: bool,
 }
@@ -238,6 +301,7 @@ impl AtomicDrmSurface {
             vrr: false,
             connectors: connectors.iter().copied().collect(),
             hdr_props: state.hdr_props.clone(),
+            crtc_color: CrtcColorState::defaults(&prop_mapping.read().unwrap(), crtc),
         };
 
         drop(_guard);
@@ -252,6 +316,8 @@ impl AtomicDrmSurface {
             state: RwLock::new(state),
             pending: RwLock::new(pending),
             hdr_dirty: AtomicBool::new(false),
+            plane_colors: Default::default(),
+            committed_plane_colors: Default::default(),
             span,
             supports_async_page_flips,
         };
@@ -387,6 +453,7 @@ impl AtomicDrmSurface {
                     fb: test_buffer.fb,
                     fence: None,
                     yuv: None,
+                    color: None,
                 }),
             };
 
@@ -401,6 +468,7 @@ impl AtomicDrmSurface {
                 [],
                 [&plane_state],
                 &pending.hdr_props,
+                Some(&pending.crtc_color),
                 false,
             )?;
             self.fd
@@ -449,6 +517,7 @@ impl AtomicDrmSurface {
                 fb: test_buffer.fb,
                 fence: None,
                 yuv: None,
+                color: None,
             }),
         };
 
@@ -463,6 +532,7 @@ impl AtomicDrmSurface {
             [&conn],
             [&plane_state],
             &pending.hdr_props,
+            Some(&pending.crtc_color),
             false,
         )?;
         self.fd
@@ -512,6 +582,7 @@ impl AtomicDrmSurface {
                 fb: test_buffer.fb,
                 fence: None,
                 yuv: None,
+                color: None,
             }),
         };
         let req = AtomicRequest::build_request(
@@ -523,6 +594,7 @@ impl AtomicDrmSurface {
             removed,
             [&plane_state],
             &pending.hdr_props,
+            Some(&pending.crtc_color),
             false,
         )?;
 
@@ -569,6 +641,7 @@ impl AtomicDrmSurface {
                 fb: test_buffer.fb,
                 fence: None,
                 yuv: None,
+                color: None,
             }),
         };
         let req = AtomicRequest::build_request(
@@ -580,6 +653,7 @@ impl AtomicDrmSurface {
             [],
             [&plane_state],
             &pending.hdr_props,
+            Some(&pending.crtc_color),
             false,
         )?;
         if let Err(err) = self
@@ -694,6 +768,7 @@ impl AtomicDrmSurface {
                 fb: test_buffer.fb,
                 fence: None,
                 yuv: None,
+                color: None,
             }),
         };
 
@@ -706,6 +781,7 @@ impl AtomicDrmSurface {
             &[],
             [&plane_config],
             &pending.hdr_props,
+            Some(&pending.crtc_color),
             false,
         )?;
 
@@ -751,6 +827,139 @@ impl AtomicDrmSurface {
         colorspace: Option<u64>,
         hdr_metadata_blob: Option<u64>,
     ) -> Result<bool, Error> {
+        self.set_output_color_properties(conn, colorspace, hdr_metadata_blob, None)
+    }
+
+    /// Post-blending color capabilities of the CRTC.
+    pub fn crtc_color_caps(&self) -> CrtcColorCaps {
+        let mapping = self.prop_mapping.read().unwrap();
+        let enums = mapping.crtc_color.get(&self.crtc);
+        CrtcColorCaps {
+            pq_encode: enums.is_some_and(|e| {
+                e.regamma_pq.is_some() && e.regamma_default.is_some() && e.regamma_divisor
+            }),
+            ctm: enums.is_some_and(|e| e.ctm),
+        }
+    }
+
+    fn crtc_color_state(&self, mapping: &PropMapping, color: CrtcColor) -> Result<CrtcColorState, Error> {
+        let enums = mapping.crtc_color.get(&self.crtc).cloned().unwrap_or_default();
+        let unknown = |name| Error::UnknownProperty {
+            handle: self.crtc.into(),
+            name,
+        };
+        let mut state = CrtcColorState::defaults(mapping, self.crtc);
+        if let Some(divisor) = color.pq_divisor {
+            state.regamma_tf = Some(enums.regamma_pq.ok_or(unknown("NV_CRTC_REGAMMA_TF"))?);
+            if !enums.regamma_divisor {
+                return Err(unknown("NV_CRTC_REGAMMA_DIVISOR"));
+            }
+            // The divisor property only accepts values >= 1.0.
+            state.regamma_divisor = Some(to_s31_32(divisor.max(1.0)));
+        }
+        if let Some(ctm) = color.ctm {
+            if !enums.ctm {
+                return Err(unknown("CTM"));
+            }
+            let data = ctm.iter().flat_map(|v| to_s31_32(*v).to_ne_bytes()).collect();
+            let blob = ColorBlob::create(self.fd.device_fd(), data).map_err(|source| {
+                Error::Access(AccessError {
+                    errmsg: "Failed to create CTM blob",
+                    dev: self.fd.dev_path(),
+                    source,
+                })
+            })?;
+            state.ctm = Some(blob.id());
+            state.ctm_blob = Some(Arc::new(blob));
+        }
+        Ok(state)
+    }
+
+    fn plane_colors_unchanged(&self, planes: &[PlaneState<'_>]) -> bool {
+        let committed = self.committed_plane_colors.lock().unwrap();
+        planes.iter().all(|plane| {
+            let new = plane.config.as_ref().and_then(|c| c.color.as_ref());
+            let old = committed.get(&plane.handle).and_then(|c| c.as_ref());
+            match (old, new) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || (a.pipeline == b.pipeline && a.props == b.props),
+                _ => false,
+            }
+        })
+    }
+
+    fn record_plane_colors(&self, planes: &[PlaneState<'_>]) {
+        let mut committed = self.committed_plane_colors.lock().unwrap();
+        for plane in planes {
+            committed.insert(
+                plane.handle,
+                plane.config.as_ref().and_then(|c| c.color.clone()),
+            );
+        }
+    }
+
+    /// Whether `plane` offers color pipelines.
+    pub fn plane_has_color_pipeline(&self, plane: plane::Handle) -> bool {
+        self.prop_mapping
+            .read()
+            .unwrap()
+            .plane_pipelines
+            .get(&plane)
+            .is_some_and(|p| !p.is_empty())
+    }
+
+    /// Resolves the color programming `plane` needs to show a framebuffer with `transform`
+    /// (`yuv` set for YCbCr framebuffers).
+    pub fn resolve_plane_color(
+        &self,
+        plane: plane::Handle,
+        transform: Option<&PlaneColorTransform>,
+        yuv: Option<YuvConversionHints>,
+    ) -> Result<Option<Arc<PlaneColor>>, Error> {
+        let mapping = self.prop_mapping.read().unwrap();
+        let has_pipeline_prop = mapping.plane_prop_handle(plane, "COLOR_PIPELINE").is_ok();
+        let mut transform = transform.copied().unwrap_or_default();
+        if let Some(hints) = yuv {
+            if !has_pipeline_prop {
+                // COLOR_ENCODING / COLOR_RANGE convert; anything else needs a pipeline.
+                return if transform.is_identity() {
+                    Ok(None)
+                } else {
+                    Err(Error::UnsupportedPlaneConfiguration(plane))
+                };
+            }
+            transform.pre_matrix = Some(yuv_to_rgb_matrix(hints));
+        }
+        if transform.is_identity() {
+            return Ok(None);
+        }
+        let pipelines = mapping
+            .plane_pipelines
+            .get(&plane)
+            .filter(|p| !p.is_empty())
+            .cloned()
+            .ok_or(Error::UnsupportedPlaneConfiguration(plane))?;
+        drop(mapping);
+
+        self.plane_colors
+            .lock()
+            .unwrap()
+            .resolve(self.fd.device_fd(), plane, &pipelines, &transform)
+            .map(Some)
+            .ok_or(Error::UnsupportedPlaneConfiguration(plane))
+    }
+
+    /// Sets connector HDR properties together with the CRTC's post-blending color stage (`None`
+    /// keeps the pending one), to be committed atomically with the next frame.
+    ///
+    /// Tests like [`AtomicDrmSurface::set_hdr_properties`].
+    pub fn set_output_color_properties(
+        &self,
+        conn: connector::Handle,
+        colorspace: Option<u64>,
+        hdr_metadata_blob: Option<u64>,
+        crtc_color: Option<CrtcColor>,
+    ) -> Result<bool, Error> {
         if !self.active.load(Ordering::SeqCst) {
             return Err(Error::DeviceInactive);
         }
@@ -764,15 +973,22 @@ impl AtomicDrmSurface {
 
         let mut current = self.state.write().unwrap();
         let mut pending = self.pending.write().unwrap();
+        let prop_mapping = self.prop_mapping.read().unwrap();
+
+        let test_crtc_color = match crtc_color {
+            Some(color) => self.crtc_color_state(&prop_mapping, color)?,
+            None => pending.crtc_color.clone(),
+        };
 
         if pending.hdr_props.get(&conn) == Some(&new_props)
             && current.hdr_props.get(&conn) == Some(&new_props)
+            && pending.crtc_color == test_crtc_color
+            && current.crtc_color == test_crtc_color
             && !self.hdr_dirty.load(Ordering::SeqCst)
         {
             return Ok(false);
         }
 
-        let prop_mapping = self.prop_mapping.read().unwrap();
         let mut test_hdr_props = pending.hdr_props.clone();
         test_hdr_props.insert(conn, new_props);
 
@@ -790,6 +1006,7 @@ impl AtomicDrmSurface {
                 fb: test_buffer.fb,
                 fence: None,
                 yuv: None,
+                color: None,
             }),
         };
 
@@ -802,6 +1019,7 @@ impl AtomicDrmSurface {
             &[],
             [&plane_config],
             &test_hdr_props,
+            Some(&test_crtc_color),
             false,
         )?;
 
@@ -814,6 +1032,8 @@ impl AtomicDrmSurface {
             {
                 pending.hdr_props = test_hdr_props.clone();
                 current.hdr_props = test_hdr_props;
+                pending.crtc_color = test_crtc_color.clone();
+                current.crtc_color = test_crtc_color;
                 self.hdr_dirty.store(true, Ordering::SeqCst);
                 return Ok(false);
             }
@@ -828,6 +1048,7 @@ impl AtomicDrmSurface {
             .map_err(|_| Error::TestFailed(self.crtc))?;
 
         pending.hdr_props = test_hdr_props;
+        pending.crtc_color = test_crtc_color;
         self.hdr_dirty.store(true, Ordering::SeqCst);
         Ok(true)
     }
@@ -877,6 +1098,9 @@ impl AtomicDrmSurface {
         } else {
             &empty_hdr
         };
+        let crtc_color = (!async_commit
+            && (pending.crtc_color != current.crtc_color || self.hdr_dirty.load(Ordering::SeqCst)))
+        .then_some(&pending.crtc_color);
 
         let req = AtomicRequest::build_request(
             &prop_mapping,
@@ -887,6 +1111,7 @@ impl AtomicDrmSurface {
             removed,
             &*planes,
             hdr_props,
+            crtc_color,
             async_commit,
         )?;
 
@@ -989,6 +1214,7 @@ impl AtomicDrmSurface {
                 removed,
                 &*planes,
                 &pending.hdr_props,
+                Some(&pending.crtc_color),
                 false,
             )?;
 
@@ -1047,6 +1273,7 @@ impl AtomicDrmSurface {
         if result.is_ok() {
             *current = pending.clone();
             self.hdr_dirty.store(false, Ordering::SeqCst);
+            self.record_plane_colors(&planes);
             for plane in planes.iter() {
                 if plane.config.is_some() {
                     used_planes.insert(plane.handle);
@@ -1086,16 +1313,18 @@ impl AtomicDrmSurface {
             return Err(Error::DeviceInactive);
         }
 
+        let planes = planes.into_iter().collect::<Vec<_>>();
+
         let hdr_dirty = self.hdr_dirty.load(Ordering::SeqCst);
-        if hdr_dirty {
-            // Connector property updates (Colorspace / HDR_OUTPUT_METADATA) are forbidden on
-            // async page flips; force a synchronous vsync atomic flip for the transition frame.
+        if hdr_dirty || !self.plane_colors_unchanged(&planes) {
+            // Connector property updates (Colorspace / HDR_OUTPUT_METADATA) and colorops are
+            // forbidden on async page flips; force a synchronous vsync atomic flip for the
+            // transition frame.
             flip_flags.remove(AtomicCommitFlags::PAGE_FLIP_ASYNC);
         }
 
         let is_async = flip_flags.contains(AtomicCommitFlags::PAGE_FLIP_ASYNC);
         let mut used_planes = self.used_planes.lock().unwrap();
-        let planes = planes.into_iter().collect::<Vec<_>>();
 
         // page flips work just like commits with fewer parameters..
         let prop_mapping = self.prop_mapping.read().unwrap();
@@ -1106,6 +1335,7 @@ impl AtomicDrmSurface {
         } else {
             &empty_hdr
         };
+        let crtc_color = hdr_dirty.then_some(&current.crtc_color);
         let mut req = AtomicRequest::build_request(
             &prop_mapping,
             self.crtc,
@@ -1115,6 +1345,7 @@ impl AtomicDrmSurface {
             [],
             &*planes,
             hdr_props,
+            crtc_color,
             is_async,
         )?;
         drop(current);
@@ -1149,6 +1380,9 @@ impl AtomicDrmSurface {
         if res.is_ok() {
             if hdr_dirty {
                 self.hdr_dirty.store(false, Ordering::SeqCst);
+            }
+            if !is_async {
+                self.record_plane_colors(&planes);
             }
             for plane in planes.iter() {
                 if plane.config.is_some() {
@@ -1191,6 +1425,7 @@ impl AtomicDrmSurface {
 
         if result.is_ok() {
             self.used_planes.lock().unwrap().remove(&plane);
+            self.committed_plane_colors.lock().unwrap().insert(plane, None);
         }
 
         result
@@ -1233,6 +1468,7 @@ impl AtomicDrmSurface {
 
         if res.is_ok() {
             self.used_planes.lock().unwrap().clear();
+            self.committed_plane_colors.lock().unwrap().clear();
             self.state.write().unwrap().clear();
         }
 
@@ -1381,6 +1617,7 @@ struct AtomicRequest<'a> {
     crtc_props: HashMap<crtc::Handle, HashMap<&'static str, property::Value<'a>>>,
     connector_props: HashMap<connector::Handle, HashMap<&'static str, property::Value<'a>>>,
     plane_props: HashMap<plane::Handle, HashMap<&'static str, property::Value<'a>>>,
+    colorop_props: Vec<(crate::backend::drm::colorop::ColorOpHandle, property::Handle, u64)>,
 }
 
 #[cfg(not(debug_assertions))]
@@ -1397,6 +1634,7 @@ impl fmt::Debug for AtomicRequest<'_> {
             .field("crtcs", &self.crtc_props)
             .field("connectors", &self.connector_props)
             .field("plane", &self.plane_props)
+            .field("colorops", &self.colorop_props)
             .finish()
     }
 }
@@ -1409,6 +1647,20 @@ impl<'a> AtomicRequest<'a> {
             crtc_props: HashMap::new(),
             connector_props: HashMap::new(),
             plane_props: HashMap::new(),
+            colorop_props: Vec::new(),
+        }
+    }
+
+    fn set_crtc_color(&mut self, crtc: crtc::Handle, color: &CrtcColorState) {
+        let crtc_props = self.crtc_props.entry(crtc).or_default();
+        if let Some(tf) = color.regamma_tf {
+            crtc_props.insert("NV_CRTC_REGAMMA_TF", property::Value::Unknown(tf));
+        }
+        if let Some(divisor) = color.regamma_divisor {
+            crtc_props.insert("NV_CRTC_REGAMMA_DIVISOR", property::Value::UnsignedRange(divisor));
+        }
+        if let Some(ctm) = color.ctm {
+            crtc_props.insert("CTM", property::Value::Blob(ctm));
         }
     }
 
@@ -1564,10 +1816,34 @@ impl<'a> AtomicRequest<'a> {
                     name: "alpha",
                 });
             }
+            let has_pipeline_prop = self.mapping.plane_prop_handle(handle, "COLOR_PIPELINE").is_ok();
+            if has_pipeline_prop {
+                // Async flips may not touch colorops; the compositor keeps the color unchanged.
+                if !skip_empty_in_fence {
+                    let pipeline = config.color.as_ref().map_or(COLOR_PIPELINE_BYPASS, |c| c.pipeline);
+                    plane_props.insert("COLOR_PIPELINE", property::Value::Unknown(pipeline));
+                    if let Some(color) = config.color.as_ref() {
+                        self.colorop_props.extend(color.props.iter().copied());
+                    }
+                }
+            } else if config.color.is_some() {
+                return Err(Error::UnknownProperty {
+                    handle: handle.into(),
+                    name: "COLOR_PIPELINE",
+                });
+            }
             if let Some(hints) = config.yuv {
-                let (encoding, range) = plane_yuv_values(self.mapping, handle, hints)?;
-                plane_props.insert("COLOR_ENCODING", property::Value::Unknown(encoding));
-                plane_props.insert("COLOR_RANGE", property::Value::Unknown(range));
+                if has_pipeline_prop {
+                    // With the color pipeline cap the kernel rejects COLOR_ENCODING / COLOR_RANGE;
+                    // the pipeline's first matrix converts instead.
+                    if config.color.is_none() {
+                        return Err(Error::UnsupportedPlaneConfiguration(handle));
+                    }
+                } else {
+                    let (encoding, range) = plane_yuv_values(self.mapping, handle, hints)?;
+                    plane_props.insert("COLOR_ENCODING", property::Value::Unknown(encoding));
+                    plane_props.insert("COLOR_RANGE", property::Value::Unknown(range));
+                }
             }
             if self.mapping.plane_prop_handle(handle, "FB_DAMAGE_CLIPS").is_ok() {
                 if let Some(damage) = config.damage_clips.as_ref() {
@@ -1626,11 +1902,17 @@ impl<'a> AtomicRequest<'a> {
         if self.mapping.plane_prop_handle(plane, "IN_FENCE_FD").is_ok() {
             plane_props.insert("IN_FENCE_FD", property::Value::SignedRange(-1));
         }
+        if self.mapping.plane_prop_handle(plane, "COLOR_PIPELINE").is_ok() {
+            plane_props.insert("COLOR_PIPELINE", property::Value::Unknown(COLOR_PIPELINE_BYPASS));
+        }
         Ok(())
     }
 
     fn build(&self) -> Result<AtomicModeReq, Error> {
         let mut req = AtomicModeReq::new();
+        for (colorop, prop, value) in &self.colorop_props {
+            req.add_raw_property((*colorop).into(), *prop, *value);
+        }
 
         for (crtc, props) in &self.crtc_props {
             for (name, value) in props {
@@ -1658,6 +1940,25 @@ impl<'a> AtomicRequest<'a> {
         AtomicRequest {
             mapping,
             request: AtomicModeReq::new(),
+        }
+    }
+
+    fn set_crtc_color(&mut self, crtc: crtc::Handle, color: &CrtcColorState) {
+        if let (Some(tf), Ok(prop)) = (
+            color.regamma_tf,
+            self.mapping.crtc_prop_handle(crtc, "NV_CRTC_REGAMMA_TF"),
+        ) {
+            self.request.add_property(crtc, prop, property::Value::Unknown(tf));
+        }
+        if let (Some(divisor), Ok(prop)) = (
+            color.regamma_divisor,
+            self.mapping.crtc_prop_handle(crtc, "NV_CRTC_REGAMMA_DIVISOR"),
+        ) {
+            self.request
+                .add_property(crtc, prop, property::Value::UnsignedRange(divisor));
+        }
+        if let (Some(ctm), Ok(prop)) = (color.ctm, self.mapping.crtc_prop_handle(crtc, "CTM")) {
+            self.request.add_property(crtc, prop, property::Value::Blob(ctm));
         }
     }
 
@@ -1848,18 +2149,45 @@ impl<'a> AtomicRequest<'a> {
                     name: "rotation",
                 });
             }
+            let pipeline_prop = self.mapping.plane_prop_handle(handle, "COLOR_PIPELINE").ok();
+            if let Some(prop) = pipeline_prop {
+                // Async flips may not touch colorops; the compositor keeps the color unchanged.
+                if !skip_empty_in_fence {
+                    let pipeline = config.color.as_ref().map_or(COLOR_PIPELINE_BYPASS, |c| c.pipeline);
+                    self.request
+                        .add_property(handle, prop, property::Value::Unknown(pipeline));
+                    if let Some(color) = config.color.as_ref() {
+                        for (colorop, prop, value) in &color.props {
+                            self.request.add_raw_property((*colorop).into(), *prop, *value);
+                        }
+                    }
+                }
+            } else if config.color.is_some() {
+                return Err(Error::UnknownProperty {
+                    handle: handle.into(),
+                    name: "COLOR_PIPELINE",
+                });
+            }
             if let Some(hints) = config.yuv {
-                let (encoding, range) = plane_yuv_values(self.mapping, handle, hints)?;
-                self.request.add_property(
-                    handle,
-                    self.mapping.plane_prop_handle(handle, "COLOR_ENCODING")?,
-                    property::Value::Unknown(encoding),
-                );
-                self.request.add_property(
-                    handle,
-                    self.mapping.plane_prop_handle(handle, "COLOR_RANGE")?,
-                    property::Value::Unknown(range),
-                );
+                if pipeline_prop.is_some() {
+                    // With the color pipeline cap the kernel rejects COLOR_ENCODING / COLOR_RANGE;
+                    // the pipeline's first matrix converts instead.
+                    if config.color.is_none() {
+                        return Err(Error::UnsupportedPlaneConfiguration(handle));
+                    }
+                } else {
+                    let (encoding, range) = plane_yuv_values(self.mapping, handle, hints)?;
+                    self.request.add_property(
+                        handle,
+                        self.mapping.plane_prop_handle(handle, "COLOR_ENCODING")?,
+                        property::Value::Unknown(encoding),
+                    );
+                    self.request.add_property(
+                        handle,
+                        self.mapping.plane_prop_handle(handle, "COLOR_RANGE")?,
+                        property::Value::Unknown(range),
+                    );
+                }
             }
             if let Ok(prop) = self.mapping.plane_prop_handle(handle, "alpha") {
                 self.request.add_property(
@@ -1979,6 +2307,10 @@ impl<'a> AtomicRequest<'a> {
             self.request
                 .add_property(plane, prop, property::Value::SignedRange(-1));
         }
+        if let Ok(prop) = self.mapping.plane_prop_handle(plane, "COLOR_PIPELINE") {
+            self.request
+                .add_property(plane, prop, property::Value::Unknown(COLOR_PIPELINE_BYPASS));
+        }
         Ok(())
     }
 
@@ -1998,6 +2330,7 @@ impl<'a> AtomicRequest<'a> {
         removed_connectors: impl IntoIterator<Item = &'a connector::Handle>,
         planes: impl IntoIterator<Item = &'a PlaneState<'a>>,
         hdr_props: &HashMap<connector::Handle, DrmConnectorHdrProps>,
+        crtc_color: Option<&CrtcColorState>,
         skip_empty_in_fence: bool,
     ) -> Result<AtomicRequest<'a>, Error> {
         let mut req = AtomicRequest::new(mapping);
@@ -2025,6 +2358,9 @@ impl<'a> AtomicRequest<'a> {
 
         // Set the crtc properties (active, mode_id, vrr_enabled).
         req.set_crtc(crtc, blob, vrr)?;
+        if let Some(crtc_color) = crtc_color {
+            req.set_crtc_color(crtc, crtc_color);
+        }
 
         for plane_state in planes.into_iter() {
             req.set_plane(crtc, plane_state, skip_empty_in_fence)?;

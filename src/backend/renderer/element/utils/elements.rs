@@ -101,6 +101,12 @@ impl<E: Element> Element for RescaleRenderElement<E> {
         }
     }
 
+    fn scanout_color_transform(
+        &self,
+    ) -> Option<crate::backend::renderer::element::scanout_color::PlaneColorTransform> {
+        self.element.scanout_color_transform()
+    }
+
     fn presentation_mode(&self) -> PresentationMode {
         self.element.presentation_mode()
     }
@@ -308,6 +314,12 @@ impl<E: Element> Element for CropRenderElement<E> {
         self.element.framebuffer_effect_margin(scale)
     }
 
+    fn scanout_color_transform(
+        &self,
+    ) -> Option<crate::backend::renderer::element::scanout_color::PlaneColorTransform> {
+        self.element.scanout_color_transform()
+    }
+
     fn presentation_mode(&self) -> PresentationMode {
         self.element.presentation_mode()
     }
@@ -431,6 +443,12 @@ impl<E: Element> Element for RelocateRenderElement<E> {
 
     fn framebuffer_effect_margin(&self, scale: Scale<f64>) -> i32 {
         self.element.framebuffer_effect_margin(scale)
+    }
+
+    fn scanout_color_transform(
+        &self,
+    ) -> Option<crate::backend::renderer::element::scanout_color::PlaneColorTransform> {
+        self.element.scanout_color_transform()
     }
 
     fn presentation_mode(&self) -> PresentationMode {

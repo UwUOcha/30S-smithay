@@ -71,6 +71,7 @@
 //! [`DrmDevice`] instead.
 
 #[cfg(all(feature = "wayland_frontend", feature = "backend_gbm"))]
+pub mod colorop;
 pub mod compositor;
 pub(crate) mod device;
 #[cfg(feature = "backend_drm")]
@@ -98,7 +99,9 @@ pub use error::Error as DrmError;
 use indexmap::IndexSet;
 #[cfg(feature = "backend_gbm")]
 pub use surface::gbm::{Error as GbmBufferedSurfaceError, GbmBufferedSurface};
-pub use surface::{DrmSurface, PlaneConfig, PlaneDamageClips, PlaneState, VrrSupport};
+pub use surface::{
+    CrtcColor, CrtcColorCaps, DrmSurface, PlaneConfig, PlaneDamageClips, PlaneState, VrrSupport,
+};
 
 use drm::{
     DriverCapability,
