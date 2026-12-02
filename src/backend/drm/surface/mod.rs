@@ -172,13 +172,17 @@ pub struct PlaneConfig<'a> {
 }
 
 /// Post-blending color stage of a CRTC
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct CrtcColor {
     /// Encode the blended linear light to SMPTE ST 2084 PQ, with a blended value of `divisor`
     /// becoming 10 000 cd/m² (NVIDIA `NV_CRTC_REGAMMA_TF` / `NV_CRTC_REGAMMA_DIVISOR`).
     ///
     /// `None` leaves the output unencoded, as without color management.
     pub pq_divisor: Option<f64>,
+    /// Post-blending per-channel 16-bit regamma LUT (`NV_CRTC_REGAMMA_LUT`), with length
+    /// [`CrtcColorCaps::regamma_lut_size`]. When combined with [`Self::pq_divisor`], NVIDIA's
+    /// driver composes it over its logarithmic PQ VSS OLUT.
+    pub regamma_lut: Option<Arc<[[u16; 3]]>>,
     /// Row-major 3x3 matrix applied to blended pixels of planes without a color pipeline (`CTM`)
     ///
     /// `None` is the identity.
@@ -192,6 +196,8 @@ pub struct CrtcColorCaps {
     pub pq_encode: bool,
     /// The CRTC has a `CTM` ([`CrtcColor::ctm`])
     pub ctm: bool,
+    /// Number of entries accepted by `NV_CRTC_REGAMMA_LUT` (`0` if unsupported)
+    pub regamma_lut_size: u32,
 }
 
 /// VRR support state

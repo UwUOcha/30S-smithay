@@ -46,6 +46,10 @@ pub struct CrtcColorEnums {
     pub regamma_pq: Option<u64>,
     /// NVIDIA `NV_CRTC_REGAMMA_DIVISOR` exists
     pub regamma_divisor: bool,
+    /// NVIDIA `NV_CRTC_REGAMMA_LUT` exists
+    pub regamma_lut: bool,
+    /// Immutable `NV_CRTC_REGAMMA_LUT_SIZE` value (`0` if absent)
+    pub regamma_lut_size: u32,
     /// The CRTC has a `CTM` property
     pub ctm: bool,
 }
@@ -377,6 +381,20 @@ fn enum_value<D: ControlDevice>(fd: &D, prop: Option<&property::Handle>, name: &
         .map(|value| value.value())
 }
 
+fn crtc_prop_value<D: ControlDevice>(
+    fd: &D,
+    crtc: crtc::Handle,
+    prop: Option<&property::Handle>,
+) -> Option<u64> {
+    let target = *prop?;
+    let props = fd.get_properties(crtc).ok()?;
+    let (ids, vals) = props.as_props_and_values();
+    ids.iter()
+        .zip(vals.iter())
+        .find(|(id, _)| **id == target)
+        .map(|(_, val)| *val)
+}
+
 /// Looks up the CRTCs' post-blending color properties.
 fn map_crtc_color_enums<D: ControlDevice>(
     fd: &D,
@@ -386,10 +404,20 @@ fn map_crtc_color_enums<D: ControlDevice>(
         .iter()
         .map(|(crtc, props)| {
             let regamma = props.get("NV_CRTC_REGAMMA_TF");
+            let regamma_lut = props.contains_key("NV_CRTC_REGAMMA_LUT");
+            let regamma_lut_size = if regamma_lut {
+                crtc_prop_value(fd, *crtc, props.get("NV_CRTC_REGAMMA_LUT_SIZE"))
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
             let enums = CrtcColorEnums {
                 regamma_default: enum_value(fd, regamma, "Default"),
                 regamma_pq: enum_value(fd, regamma, "PQ (Perceptual Quantizer)"),
                 regamma_divisor: props.contains_key("NV_CRTC_REGAMMA_DIVISOR"),
+                regamma_lut,
+                regamma_lut_size,
                 ctm: props.contains_key("CTM"),
             };
             (*crtc, enums)

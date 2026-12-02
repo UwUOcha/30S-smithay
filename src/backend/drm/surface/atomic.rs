@@ -55,6 +55,9 @@ pub struct DrmConnectorHdrProps {
 pub struct CrtcColorState {
     regamma_tf: Option<u64>,
     regamma_divisor: Option<u64>,
+    regamma_lut: Option<u64>,
+    /// Keeps the regamma LUT blob we created alive while it is in use
+    regamma_lut_blob: Option<Arc<ColorBlob>>,
     ctm: Option<u64>,
     /// Keeps the CTM blob we created alive while it is in use
     ctm_blob: Option<Arc<ColorBlob>>,
@@ -64,17 +67,20 @@ impl PartialEq for CrtcColorState {
     fn eq(&self, other: &Self) -> bool {
         self.regamma_tf == other.regamma_tf
             && self.regamma_divisor == other.regamma_divisor
+            && self.regamma_lut == other.regamma_lut
             && self.ctm == other.ctm
     }
 }
 
 impl CrtcColorState {
-    /// The driver defaults: no output encoding, identity CTM.
+    /// The driver defaults: no output encoding, no regamma LUT, identity CTM.
     fn defaults(mapping: &PropMapping, crtc: crtc::Handle) -> Self {
         let enums = mapping.crtc_color.get(&crtc);
         CrtcColorState {
             regamma_tf: enums.and_then(|e| e.regamma_default),
             regamma_divisor: enums.filter(|e| e.regamma_divisor).map(|_| 1u64 << 32),
+            regamma_lut: enums.filter(|e| e.regamma_lut).map(|_| 0),
+            regamma_lut_blob: None,
             ctm: enums.filter(|e| e.ctm).map(|_| 0),
             ctm_blob: None,
         }
@@ -94,6 +100,8 @@ impl CrtcColorState {
                 state.regamma_tf = Some(val);
             } else if props.get("NV_CRTC_REGAMMA_DIVISOR") == Some(&id) {
                 state.regamma_divisor = Some(val);
+            } else if props.get("NV_CRTC_REGAMMA_LUT") == Some(&id) {
+                state.regamma_lut = Some(val);
             } else if props.get("CTM") == Some(&id) {
                 state.ctm = Some(val);
             }
@@ -839,6 +847,7 @@ impl AtomicDrmSurface {
                 e.regamma_pq.is_some() && e.regamma_default.is_some() && e.regamma_divisor
             }),
             ctm: enums.is_some_and(|e| e.ctm),
+            regamma_lut_size: enums.filter(|e| e.regamma_lut).map_or(0, |e| e.regamma_lut_size),
         }
     }
 
@@ -856,6 +865,30 @@ impl AtomicDrmSurface {
             }
             // The divisor property only accepts values >= 1.0.
             state.regamma_divisor = Some(to_s31_32(divisor.max(1.0)));
+        }
+        if let Some(lut) = color.regamma_lut {
+            if !enums.regamma_lut || enums.regamma_lut_size == 0 {
+                return Err(unknown("NV_CRTC_REGAMMA_LUT"));
+            }
+            if lut.len() != enums.regamma_lut_size as usize {
+                return Err(Error::TestFailed(self.crtc));
+            }
+            let mut data = Vec::with_capacity(lut.len() * 8);
+            for &[r, g, b] in lut.iter() {
+                data.extend_from_slice(&r.to_ne_bytes());
+                data.extend_from_slice(&g.to_ne_bytes());
+                data.extend_from_slice(&b.to_ne_bytes());
+                data.extend_from_slice(&0u16.to_ne_bytes());
+            }
+            let blob = ColorBlob::create(self.fd.device_fd(), data).map_err(|source| {
+                Error::Access(AccessError {
+                    errmsg: "Failed to create NV_CRTC_REGAMMA_LUT blob",
+                    dev: self.fd.dev_path(),
+                    source,
+                })
+            })?;
+            state.regamma_lut = Some(blob.id());
+            state.regamma_lut_blob = Some(Arc::new(blob));
         }
         if let Some(ctm) = color.ctm {
             if !enums.ctm {
@@ -1659,6 +1692,9 @@ impl<'a> AtomicRequest<'a> {
         if let Some(divisor) = color.regamma_divisor {
             crtc_props.insert("NV_CRTC_REGAMMA_DIVISOR", property::Value::UnsignedRange(divisor));
         }
+        if let Some(lut) = color.regamma_lut {
+            crtc_props.insert("NV_CRTC_REGAMMA_LUT", property::Value::Blob(lut));
+        }
         if let Some(ctm) = color.ctm {
             crtc_props.insert("CTM", property::Value::Blob(ctm));
         }
@@ -1956,6 +1992,12 @@ impl<'a> AtomicRequest<'a> {
         ) {
             self.request
                 .add_property(crtc, prop, property::Value::UnsignedRange(divisor));
+        }
+        if let (Some(lut), Ok(prop)) = (
+            color.regamma_lut,
+            self.mapping.crtc_prop_handle(crtc, "NV_CRTC_REGAMMA_LUT"),
+        ) {
+            self.request.add_property(crtc, prop, property::Value::Blob(lut));
         }
         if let (Some(ctm), Ok(prop)) = (color.ctm, self.mapping.crtc_prop_handle(crtc, "CTM")) {
             self.request.add_property(crtc, prop, property::Value::Blob(ctm));
