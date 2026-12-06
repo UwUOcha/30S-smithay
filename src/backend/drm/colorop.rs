@@ -437,13 +437,25 @@ fn plan_pipeline(pipeline: &ColorPipeline, t: &PlaneColorTransform) -> Option<Ve
         .then_some(settings)
 }
 
-/// Picks the shortest pipeline expressing `t`.
+/// Whether `pipeline` executes all of its colorops on a framebuffer of the given sample kind.
+///
+/// On NVIDIA display engines, hardware ILUT (`DEGAMMA_TF` / `DEGAMMA_LUT`) and input format CTM
+/// are silently bypassed for FP16 surfaces (`AB4H`/`XB4H`), even though `nvidia-drm` accepts the
+/// integer pipelines (`"NVIDIA Full"` / `"NVIDIA Lite"`) in `atomic_check`. Only the FP pipelines
+/// (`"NVIDIA FP Full"` / `"NVIDIA FP Lite"`) match what the hardware actually runs on FP16.
+fn pipeline_supports_format(pipeline: &ColorPipeline, is_float: bool) -> bool {
+    !(is_float && pipeline.name.starts_with("NVIDIA ") && !pipeline.name.starts_with("NVIDIA FP"))
+}
+
+/// Picks the shortest pipeline expressing `t` for the framebuffer's sample kind.
 fn choose_pipeline<'a>(
     pipelines: &'a [ColorPipeline],
     t: &PlaneColorTransform,
+    is_float: bool,
 ) -> Option<(&'a ColorPipeline, Vec<OpSetting>)> {
     pipelines
         .iter()
+        .filter(|p| pipeline_supports_format(p, is_float))
         .filter_map(|p| plan_pipeline(p, t).map(|s| (p, s)))
         .min_by_key(|(p, _)| p.ops.len())
 }
@@ -511,7 +523,7 @@ fn lut1d_bytes(samples: &[f64]) -> Vec<u8> {
 /// Per-surface cache of resolved plane colors and their blobs
 #[derive(Debug, Default)]
 pub(crate) struct PlaneColorCache {
-    entries: HashMap<(plane::Handle, Vec<u64>), Option<Arc<PlaneColor>>>,
+    entries: HashMap<(plane::Handle, bool, Vec<u64>), Option<Arc<PlaneColor>>>,
     blobs: HashMap<Vec<u8>, Weak<ColorBlob>>,
 }
 
@@ -533,8 +545,9 @@ impl PlaneColorCache {
         plane: plane::Handle,
         pipelines: &[ColorPipeline],
         t: &PlaneColorTransform,
+        is_float: bool,
     ) -> Option<Arc<PlaneColor>> {
-        let key = (plane, t.key());
+        let key = (plane, is_float, t.key());
         if let Some(entry) = self.entries.get(&key) {
             return entry.clone();
         }
@@ -543,7 +556,7 @@ impl PlaneColorCache {
             self.entries.clear();
         }
 
-        let resolved = self.build(fd, plane, pipelines, t);
+        let resolved = self.build(fd, plane, pipelines, t, is_float);
         self.entries.insert(key, resolved.clone());
         resolved
     }
@@ -554,11 +567,13 @@ impl PlaneColorCache {
         plane: plane::Handle,
         pipelines: &[ColorPipeline],
         t: &PlaneColorTransform,
+        is_float: bool,
     ) -> Option<Arc<PlaneColor>> {
-        let Some((pipeline, settings)) = choose_pipeline(pipelines, t) else {
+        let Some((pipeline, settings)) = choose_pipeline(pipelines, t, is_float) else {
             debug!(
                 ?plane,
                 ?t,
+                is_float,
                 "no color pipeline can express the plane color transform"
             );
             return None;
@@ -722,7 +737,7 @@ mod tests {
             eotf: Some(PlaneEotf::Power(2.4)),
             matrix: Some(IDENTITY_MATRIX),
         };
-        let (p, s) = choose_pipeline(&pipelines, &t).unwrap();
+        let (p, s) = choose_pipeline(&pipelines, &t, false).unwrap();
         assert_eq!(p.name, "NVIDIA Lite");
         assert_eq!(s[0], OpSetting::Bypass);
         assert_eq!(s[1], OpSetting::Bypass);
@@ -740,10 +755,41 @@ mod tests {
             eotf: Some(PlaneEotf::Pq125),
             matrix: Some(m),
         };
-        let (p, s) = choose_pipeline(&pipelines, &t).unwrap();
+        let (p, s) = choose_pipeline(&pipelines, &t, false).unwrap();
         assert_eq!(p.name, "NVIDIA Lite");
         assert_eq!(s[1], OpSetting::Curve(2));
         assert_eq!(s[4], OpSetting::Ctm(m));
+    }
+
+    #[test]
+    fn fp16_rejects_nvidia_integer_pipelines_for_nonlinear_transforms() {
+        let pipelines = nvidia_primary();
+        let pq = PlaneColorTransform {
+            pre_matrix: None,
+            eotf: Some(PlaneEotf::Pq125),
+            matrix: Some(scale_matrix(IDENTITY_MATRIX, 80.0 / 60.0)),
+        };
+        // Integer PQ (e.g. AB30) uses NVIDIA Lite; FP16 PQ (e.g. mpv AB4H) must fall back to GPU
+        // compositing because nvidia-modeset silently disables ILUT on FP16 surfaces.
+        assert_eq!(choose_pipeline(&pipelines, &pq, false).unwrap().0.name, "NVIDIA Lite");
+        assert!(choose_pipeline(&pipelines, &pq, true).is_none());
+
+        let sdr = PlaneColorTransform {
+            pre_matrix: None,
+            eotf: Some(PlaneEotf::Power(2.2)),
+            matrix: Some(IDENTITY_MATRIX),
+        };
+        assert!(choose_pipeline(&pipelines, &sdr, true).is_none());
+
+        // Linear FP16 (scRGB) only needs BLEND_CTM and still scans out via NVIDIA FP Lite.
+        let scrgb = PlaneColorTransform {
+            pre_matrix: None,
+            eotf: None,
+            matrix: Some(scale_matrix(IDENTITY_MATRIX, 80.0 / 60.0)),
+        };
+        let (p, s) = choose_pipeline(&pipelines, &scrgb, true).unwrap();
+        assert_eq!(p.name, "NVIDIA FP Lite");
+        assert_eq!(s, vec![OpSetting::Ctm(scale_matrix(IDENTITY_MATRIX, 80.0 / 60.0))]);
     }
 
     #[test]
@@ -762,7 +808,7 @@ mod tests {
             eotf: Some(PlaneEotf::Pq125),
             matrix: None,
         };
-        let (_, s) = choose_pipeline(&pipelines, &t).unwrap();
+        let (_, s) = choose_pipeline(&pipelines, &t, false).unwrap();
         let OpSetting::Lut1d(lut) = &s[2] else { panic!() };
         assert!((lut[1023] - 1.0).abs() < 1e-9);
         assert_eq!(s[4], OpSetting::Ctm(scale_matrix(IDENTITY_MATRIX, 125.0)));
@@ -776,7 +822,7 @@ mod tests {
             eotf: None,
             matrix: Some(scale_matrix(IDENTITY_MATRIX, 0.5)),
         };
-        let (p, _) = choose_pipeline(&pipelines, &t).unwrap();
+        let (p, _) = choose_pipeline(&pipelines, &t, true).unwrap();
         assert_eq!(p.name, "NVIDIA FP Lite");
     }
 
@@ -794,7 +840,7 @@ mod tests {
             matrix: None,
         };
         // FP Lite's only matrix runs after blending setup, never for YCbCr.
-        let (p, s) = choose_pipeline(&pipelines, &t).unwrap();
+        let (p, s) = choose_pipeline(&pipelines, &t, false).unwrap();
         assert_eq!(p.name, "NVIDIA Lite");
         assert_eq!(s[0], OpSetting::Ctm(yuv));
     }
@@ -819,14 +865,14 @@ mod tests {
             eotf: Some(PlaneEotf::Pq125),
             matrix: Some(scale_matrix(IDENTITY_MATRIX, 0.25)),
         };
-        let (_, s) = choose_pipeline(&pipelines, &t).unwrap();
+        let (_, s) = choose_pipeline(&pipelines, &t, false).unwrap();
         assert_eq!(s[1], OpSetting::Multiplier(0.25));
 
         // A gamut matrix cannot become a multiplier.
         let mut m = IDENTITY_MATRIX;
         m[1] = 0.1;
         let t = PlaneColorTransform { matrix: Some(m), ..t };
-        assert!(choose_pipeline(&pipelines, &t).is_none());
+        assert!(choose_pipeline(&pipelines, &t, false).is_none());
     }
 
     #[test]
@@ -944,8 +990,13 @@ mod tests {
                         .collect::<Vec<_>>()
                 );
             }
-            for (name, t) in &transforms {
-                match cache.resolve(&fd, plane, &pipelines, t) {
+            for (name, t, is_float) in [
+                (&transforms[0].0, &transforms[0].1, false),
+                (&transforms[1].0, &transforms[1].1, false),
+                (&transforms[2].0, &transforms[2].1, true),
+                (&transforms[3].0, &transforms[3].1, false),
+            ] {
+                match cache.resolve(&fd, plane, &pipelines, t, is_float) {
                     Some(color) => {
                         resolved_any = true;
                         println!(

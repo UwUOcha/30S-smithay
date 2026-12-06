@@ -4929,12 +4929,20 @@ where
             None
         };
 
-        let yuv = is_yuv_format(element_config.properties.format.code)
-            .then(|| element_config.buffer.buffer.yuv_conversion_hints());
+        let format = element_config.properties.format.code;
+        let yuv = is_yuv_format(format).then(|| element_config.buffer.buffer.yuv_conversion_hints());
+        let is_float = matches!(
+            format,
+            DrmFourcc::Abgr16161616f
+                | DrmFourcc::Xbgr16161616f
+                | DrmFourcc::Argb16161616f
+                | DrmFourcc::Xrgb16161616f
+        );
         let color = match self.surface.resolve_plane_color(
             plane.handle,
             element_config.properties.color.as_ref(),
             yuv,
+            is_float,
         ) {
             Ok(color) => color,
             Err(err) => {

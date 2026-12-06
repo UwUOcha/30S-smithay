@@ -451,17 +451,18 @@ impl DrmSurface {
 
     /// Resolves the color programming `plane` needs to show a framebuffer with `transform`.
     ///
-    /// `yuv` is set for YCbCr framebuffers. Returns `Ok(None)` when the plane shows the
-    /// framebuffer without a pipeline, and an error when no pipeline of the plane can express the
-    /// transform.
+    /// `yuv` is set for YCbCr framebuffers, `is_float` for floating-point framebuffers. Returns
+    /// `Ok(None)` when the plane shows the framebuffer without a pipeline, and an error when no
+    /// pipeline of the plane can express the transform.
     pub fn resolve_plane_color(
         &self,
         plane: plane::Handle,
         transform: Option<&PlaneColorTransform>,
         yuv: Option<YuvConversionHints>,
+        is_float: bool,
     ) -> Result<Option<Arc<PlaneColor>>, Error> {
         match &*self.internal {
-            DrmSurfaceInternal::Atomic(surf) => surf.resolve_plane_color(plane, transform, yuv),
+            DrmSurfaceInternal::Atomic(surf) => surf.resolve_plane_color(plane, transform, yuv, is_float),
             DrmSurfaceInternal::Legacy(_) => {
                 if transform.is_some_and(|t| !t.is_identity()) {
                     Err(Error::UnsupportedPlaneConfiguration(plane))

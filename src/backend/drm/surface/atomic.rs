@@ -942,12 +942,13 @@ impl AtomicDrmSurface {
     }
 
     /// Resolves the color programming `plane` needs to show a framebuffer with `transform`
-    /// (`yuv` set for YCbCr framebuffers).
+    /// (`yuv` set for YCbCr framebuffers, `is_float` set for floating-point framebuffers).
     pub fn resolve_plane_color(
         &self,
         plane: plane::Handle,
         transform: Option<&PlaneColorTransform>,
         yuv: Option<YuvConversionHints>,
+        is_float: bool,
     ) -> Result<Option<Arc<PlaneColor>>, Error> {
         let mapping = self.prop_mapping.read().unwrap();
         let has_pipeline_prop = mapping.plane_prop_handle(plane, "COLOR_PIPELINE").is_ok();
@@ -977,7 +978,7 @@ impl AtomicDrmSurface {
         self.plane_colors
             .lock()
             .unwrap()
-            .resolve(self.fd.device_fd(), plane, &pipelines, &transform)
+            .resolve(self.fd.device_fd(), plane, &pipelines, &transform, is_float)
             .map(Some)
             .ok_or(Error::UnsupportedPlaneConfiguration(plane))
     }
