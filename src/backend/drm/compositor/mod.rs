@@ -3465,9 +3465,9 @@ where
     /// the legacy DRM `move_cursor` ioctl (`DRM_IOCTL_MODE_CURSOR`).
     ///
     /// Allowed while a page flip is in flight (`pending_frame`) or queued (`queued_frame`) as long
-    /// as no modeset/color commit is pending and the in-flight flip keeps the exact same cursor
-    /// framebuffer and geometry (drivers with `atomic_async_update` or NVKMS PIO cursor moves
-    /// execute this without blocking on the in-flight flip).
+    /// as no modeset/color commit is pending and the cursor plane remains active with unchanged
+    /// geometry (drivers with `atomic_async_update` or NVKMS PIO cursor moves execute this without
+    /// blocking on the in-flight flip, even if the pending flip swaps in a new cursor framebuffer).
     pub fn try_move_cursor_async(&mut self, element_location: Point<i32, Physical>) -> AsyncCursorMove {
         if !self.surface.is_active()
             || self.reset_pending
@@ -3529,8 +3529,7 @@ where
             else {
                 return AsyncCursorMove::NeedsRedraw;
             };
-            if *current_cursor.buffer.as_ref() != *cursor_plane_config.buffer.as_ref()
-                || current_cursor.properties.src != cursor_plane_config.properties.src
+            if current_cursor.properties.src != cursor_plane_config.properties.src
                 || current_cursor.properties.dst.size != cursor_plane_config.properties.dst.size
             {
                 return AsyncCursorMove::NeedsRedraw;
